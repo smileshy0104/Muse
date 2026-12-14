@@ -3,13 +3,18 @@ import AVFoundation
 import Combine
 
 @MainActor
-final class MusicLibrary: ObservableObject {
+final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var lists: [Playlist] = []
-    @Published private(set) var current: Track?
+    @Published private(set) var queue = PlaybackQueue()
     @Published private(set) var playing = false
+    @Published private(set) var volume: Float = 1
+    @Published private(set) var playbackNotice: String?
     @Published var problem: String?
     private var player: AVAudioPlayer?
-    private var completion: AnyCancellable?
+    private var lastAudibleVolume: Float = 1
+    var current: Track? { queue.current }
+    var elapsed: TimeInterval { player?.currentTime ?? 0 }
+    var duration: TimeInterval { player?.duration ?? 0 }
     private var readOnly = false
     private let folder: URL
     private var index: URL { folder.appending(path: "library-v1.json") }
@@ -17,6 +22,11 @@ final class MusicLibrary: ObservableObject {
 
     init(folder: URL = URL.applicationSupportDirectory.appending(path: "Muse", directoryHint: .isDirectory)) {
         self.folder = folder
+        super.init()
+        #if os(iOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
+        #endif
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: index.path) {
@@ -32,16 +42,12 @@ final class MusicLibrary: ObservableObject {
         if readOnly { throw CocoaError(.fileWriteNoPermission) }
         try JSONEncoder().encode(next).write(to: index, options: .atomic)
         lists = next
-        if let current {
-            if let updated = songs.first(where: { $0.id == current.id }) {
-                if current != updated { self.current = updated }
-            } else {
-                player?.stop()
-                completion = nil
-                player = nil
-                playing = false
-                self.current = nil
-            }
+        let previous = queue.currentID
+        let wasPlaying = playing
+        queue.reconcile(songs)
+        if previous != queue.currentID {
+            stopPlayer()
+            if let current { load(current, autoplay: wasPlaying) }
         }
     }
 
@@ -143,25 +149,86 @@ final class MusicLibrary: ObservableObject {
         return nil
     }
 
-    func play(_ track: Track) {
+    func play(_ track: Track, in items: [Track], shuffle: Bool = false) {
+        guard track.managedFilename != nil else { return }
+        var next = queue
+        next.start(items, at: track.id, shuffle: shuffle)
+        guard next.currentID == track.id else { return }
+        queue = next
+        load(track)
+    }
+
+    func choose(_ track: Track) {
+        guard queue.tracks.contains(where: { $0.id == track.id }) else { return }
+        queue.select(track.id)
+        load(track)
+    }
+
+    func step(forward: Bool) {
+        if let next = queue.neighbor(forward: forward) { choose(next) }
+    }
+
+    func enqueueNext(_ track: Track) {
+        if current == nil { play(track, in: [track]) }
+        else { queue.playNext(track) }
+    }
+
+    func removeFromQueue(_ id: UUID) { queue.remove(id) }
+    func clearOthers() { queue.keepCurrent() }
+    func toggleShuffle() { queue.toggleShuffle() }
+    func cycleRepeat() {
+        switch queue.repeatMode {
+        case .off: queue.repeatMode = .all
+        case .all: queue.repeatMode = .one
+        case .one: queue.repeatMode = .off
+        }
+    }
+
+    func setVolume(_ value: Float) {
+        guard value.isFinite else { return }
+        volume = min(1, max(0, value))
+        if volume > 0 { lastAudibleVolume = volume }
+        player?.volume = volume
+    }
+    func toggleMute() { setVolume(volume > 0 ? 0 : lastAudibleVolume) }
+
+    func seek(to seconds: TimeInterval) {
+        guard let player, seconds.isFinite else { return }
+        objectWillChange.send()
+        player.currentTime = min(max(0, seconds), max(0, player.duration - 0.01))
+    }
+
+    private func stopPlayer() {
+        player?.delegate = nil
+        player?.stop()
+        player = nil
+        playing = false
+        playbackNotice = nil
+    }
+
+    private func resume(_ audio: AVAudioPlayer) throws {
+        #if os(iOS)
+        try AVAudioSession.sharedInstance().setCategory(.playback)
+        try AVAudioSession.sharedInstance().setActive(true)
+        #endif
+        guard audio.play() else { throw CocoaError(.fileReadCorruptFile) }
+        playing = true
+    }
+
+    private func load(_ track: Track, autoplay: Bool = true) {
+        stopPlayer()
         guard let name = track.managedFilename else { return }
         do {
-            let next = try AVAudioPlayer(contentsOf: folder.appending(path: name))
-            #if os(iOS)
-            try AVAudioSession.sharedInstance().setCategory(.playback)
-            try AVAudioSession.sharedInstance().setActive(true)
-            #endif
-            guard next.play() else { problem = "播放失败，请检查音频格式。"; return }
-            player?.stop()
-            player = next
-            current = track
-            playing = true
-            completion = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect().sink { [weak self] _ in
-                guard let self, self.playing, self.player?.isPlaying == false else { return }
-                self.playing = false
-                self.completion = nil
-            }
-        } catch { problem = "无法打开音频。\n\(error.localizedDescription)" }
+            let audio = try AVAudioPlayer(contentsOf: folder.appending(path: name))
+            audio.volume = volume
+            audio.delegate = self
+            guard audio.duration > 0, audio.prepareToPlay() else { throw CocoaError(.fileReadCorruptFile) }
+            player = audio
+            if autoplay { try resume(audio) }
+        } catch {
+            stopPlayer()
+            playbackNotice = "无法播放「\(track.title)」，请检查文件或切换曲目。"
+        }
     }
 
     func pause() {
@@ -171,7 +238,38 @@ final class MusicLibrary: ObservableObject {
 
     func toggle() {
         if playing { pause() }
-        else if let player, completion != nil { playing = player.play() }
-        else if let current { play(current) }
+        else if let player {
+            do { try resume(player); playbackNotice = nil }
+            catch { playbackNotice = "暂时无法继续播放，请检查音频输出。" }
+        } else if let current { load(current) }
     }
+
+    // Ignore delayed callbacks from a replaced player. Pausing is never an end event.
+    nonisolated func audioPlayerDidFinishPlaying(_ audio: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.player === audio, self.playing else { return }
+            self.playing = false
+            guard flag else { self.playbackNotice = "音频播放中断，请检查文件。"; return }
+            if let next = self.queue.neighbor(forward: true, automatic: true) {
+                self.choose(next)
+            } else { audio.currentTime = 0 }
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ audio: AVAudioPlayer, error: Error?) {
+        Task { @MainActor [weak self] in
+            guard let self, self.player === audio else { return }
+            self.stopPlayer()
+            self.playbackNotice = "音频解码失败，请切换曲目。"
+        }
+    }
+
+    #if os(iOS)
+    @objc private func interrupted(_ note: Notification) {
+        if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue { pause() }
+    }
+    @objc private func routeChanged(_ note: Notification) {
+        if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { pause() }
+    }
+    #endif
 }

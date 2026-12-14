@@ -62,6 +62,20 @@ run_import_checks() {
     "$script_dir/ImportChecks.swift" -o "$report_dir/import-checks" && "$report_dir/import-checks"
 }
 run_muse_check imports '导入与资料库集成检查' run_import_checks
+run_playback_checks() {
+  /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift App/MusicLibrary.swift \
+    "$script_dir/PlaybackChecks.swift" -o "$report_dir/playback-checks" || return 1
+  if [[ "${MUSE_NO_AUDIO_OUTPUT:-0}" == 1 ]]; then
+    "$report_dir/playback-checks" --no-output
+  else
+    "$report_dir/playback-checks"
+  fi
+}
+run_muse_check playback '队列与本地播放检查' run_playback_checks
+if [[ "${MUSE_NO_AUDIO_OUTPUT:-0}" == 1 ]]; then
+  partial=1
+  printf '未执行  音频输出检查（MUSE_NO_AUDIO_OUTPUT=1）\n' >> "$report"
+fi
 
 if [[ -n "$full_xcode" ]]; then
   /usr/bin/xcodebuild -version || true

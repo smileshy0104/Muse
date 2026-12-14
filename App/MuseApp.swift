@@ -38,6 +38,7 @@ private struct LibraryView: View {
     @MuseState private var showingVideo = false
     @MuseState private var showingFiles = false
     @MuseState private var importing = false
+    @MuseState private var video: VideoSelection?
     @MuseState private var editing: Track?
     @MuseState private var renameTarget: Playlist?
     @MuseState private var newName = ""
@@ -72,6 +73,34 @@ private struct LibraryView: View {
         }
         guard !search.isEmpty else { return tracks }
         return tracks.filter { ($0.title + " " + $0.artist).localizedCaseInsensitiveContains(search) }
+    }
+
+    private func play(_ song: Track) {
+        if let link = song.link {
+            library.pause()
+            if song.embeddedVideoURL != nil {
+                video = VideoSelection(id: song.id, rows: items.filter { $0.embeddedVideoURL != nil })
+            } else { openURL(link) }
+        } else if library.current?.id == song.id {
+            library.toggle()
+        } else {
+            library.play(song, in: items, shuffle: library.queue.shuffled)
+        }
+    }
+
+    @ViewBuilder private var playActions: some View {
+        let local = items.filter { $0.managedFilename != nil }
+        if let first = local.first {
+            HStack(spacing: 12) {
+                Button("播放本地", systemImage: "play.fill") { library.play(first, in: local) }
+                    .buttonStyle(.borderedProminent)
+                Button("随机", systemImage: "shuffle") {
+                    if let item = local.randomElement() { library.play(item, in: local, shuffle: true) }
+                }.buttonStyle(.bordered)
+                Spacer()
+                Text("\(local.count) 首").font(.caption).foregroundStyle(.secondary)
+            }.padding(.bottom, 4)
+        }
     }
 
     private func playlistMenu(_ list: Playlist) -> some View {
@@ -127,6 +156,7 @@ private struct LibraryView: View {
                             Text(search.isEmpty ? "用右上角的加号导入视频链接或本地音乐。" : "换个歌名或歌手试试。")
                         }.padding(.top, 36)
                     } else {
+                        playActions
                         ForEach(items) { song in trackRow(song) }
                     }
                 }.padding(22)
@@ -144,22 +174,7 @@ private struct LibraryView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                if let current = library.current {
-                    HStack(spacing: 16) {
-                        Image(systemName: "waveform").font(.title2).foregroundStyle(.tint)
-                        Text(current.title).lineLimit(1).font(.headline)
-                        Spacer()
-                        Button(action: library.toggle) {
-                            Image(systemName: library.playing ? "pause.fill" : "play.fill").font(.title2).frame(width: 40, height: 40)
-                        }.buttonStyle(.plain).accessibilityLabel(library.playing ? "暂停" : "播放")
-                    }
-                    .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
-                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.35)))
-                    .shadow(color: .black.opacity(0.12), radius: 14, y: 5).padding(14)
-                }
-            }
+            .safeAreaInset(edge: .bottom) { PlaybackBar(library: library) }
         }
         .onChange(of: section) { _, _ in search = "" }
         .sheet(isPresented: $showingVideo) {
@@ -170,6 +185,7 @@ private struct LibraryView: View {
                 return true
             }
         }
+        .sheet(item: $video) { selection in VideoPlayerSheet(selection: selection) }
         .sheet(item: $editing) { track in
             TrackEditor(track: track, library: library)
         }
@@ -208,21 +224,15 @@ private struct LibraryView: View {
 
     private func trackRow(_ song: Track) -> some View {
         HStack(spacing: 12) {
-            Button {
-                if let url = song.link {
-                    library.pause()
-                    openURL(url)
-                } else if song.id == library.current?.id { library.toggle() }
-                else { library.play(song) }
-            } label: {
+            Button { play(song) } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: song.link == nil ? "waveform" : "arrow.up.right.square")
+                    Image(systemName: song.link == nil ? "waveform" : "play.rectangle")
                         .frame(width: 46, height: 46)
                         .background(.pink.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                         .foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(song.title).font(.headline).lineLimit(1)
-                        Text(song.artist + (song.link == nil ? " · 本地" : " · 在 B 站打开")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(song.artist + (song.link == nil ? " · 本地" : " · B 站")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         if let position = song.positionLabel {
                             Text(position).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
@@ -236,7 +246,12 @@ private struct LibraryView: View {
             }.buttonStyle(.plain).accessibilityLabel(song.liked ? "取消喜欢" : "喜欢")
             Menu {
                 Button("编辑歌曲", systemImage: "pencil") { editing = song }
-                if let link = song.link { ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") } }
+                if let link = song.link {
+                    Button("打开原视频", systemImage: "arrow.up.right.square") { library.pause(); openURL(link) }
+                    ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") }
+                } else if library.current != nil && library.queue.currentID != song.id {
+                    Button("下一首播放", systemImage: "text.insert") { library.enqueueNext(song) }
+                }
                 Button("从资料库移除", systemImage: "trash", role: .destructive) {
                     if let list = library.lists.first(where: { $0.tracks.contains(where: { $0.id == song.id }) }) {
                         removal = Removal(list: list, song: song)
