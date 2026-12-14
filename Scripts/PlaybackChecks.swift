@@ -39,8 +39,22 @@ import AVFoundation
         let video = try VideoImport.parse("https://www.bilibili.com/video/BV1uT4y1P7CX?p=2&t=15")[0]
         let short = try VideoImport.parse("https://b23.tv/abc")[0]
         let av = try VideoImport.parse("https://www.bilibili.com/video/av123")[0]
-        try check(video.embeddedVideoURL?.absoluteString == "https://player.bilibili.com/player.html?bvid=BV1uT4y1P7CX&p=2&t=15&autoplay=1&danmaku=0", "内嵌播放保留 BV、分 P 和起点")
-        try check(av.embeddedVideoURL?.query?.hasPrefix("aid=123&") == true && short.embeddedVideoURL == nil && a.embeddedVideoURL == nil, "AV 号与短链接回退")
+        let fullURL = try await video.playerURL { _ in throw Failure(description: "完整地址不应展开短链") }
+        try check(fullURL.absoluteString == "https://player.bilibili.com/player.html?bvid=BV1uT4y1P7CX&p=2&t=15&autoplay=1&danmaku=0", "内嵌播放保留 BV、分 P 和起点")
+        try check(try await av.playerURL().query?.hasPrefix("aid=123&") == true, "AV 号使用内嵌播放器")
+        let expanded = try await short.playerURL { address in
+            guard address.absoluteString == "https://b23.tv/abc" else { throw ImportFailure.badURL }
+            return try VideoImport.address("https://www.bilibili.com/video/BV1uT4y1P7CX?p=2&t=15")
+        }
+        try check(expanded == fullURL, "已入库的短链接展开后仍在 Muse 内播放")
+        do {
+            _ = try await short.playerURL { _ in throw MetadataError.badRedirect }
+            throw Failure(description: "短链展开失败时不能返回原站地址")
+        } catch MetadataError.badRedirect { print("✓ 短链接失败不跳转原站") }
+        do {
+            _ = try await a.playerURL()
+            throw Failure(description: "本地音频不可交给网页播放器")
+        } catch ImportFailure.badURL { print("✓ 本地音乐不走网页播放") }
         let list = Playlist(name: "测试", tracks: [a, video, b, c])
         try check(library.add(list), "创建临时混合歌单")
         var queue = PlaybackQueue()

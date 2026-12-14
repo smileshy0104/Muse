@@ -79,11 +79,15 @@ struct PlaybackQueue {
 }
 
 extension Track {
-    /// Only official external-player query parameters. Short links retain the source fallback.
-    var embeddedVideoURL: URL? {
-        guard case let .video(link, start, _) = source,
-              let address = try? VideoImport.address(link.absoluteString), let id = address.id else { return nil }
+    /// The playback action can only return an official player URL or fail in Muse.
+    func playerURL(resolve: (URL) async throws -> VideoImport.Address = VideoImport.expandShortLink) async throws -> URL {
+        guard case let .video(link, start, _) = source else { throw ImportFailure.badURL }
+        var address = try VideoImport.address(link.absoluteString)
+        if address.id == nil { address = try await resolve(address.url) }
+        guard let id = address.id else { throw MetadataError.badRedirect }
         let video = id.hasPrefix("av") ? "aid=\(id.dropFirst(2))" : "bvid=\(id)"
-        return URL(string: "https://player.bilibili.com/player.html?\(video)&p=\(address.page)&t=\(max(0, start))&autoplay=1&danmaku=0")
+        let offset = start > 0 ? start : address.start
+        guard let url = URL(string: "https://player.bilibili.com/player.html?\(video)&p=\(address.page)&t=\(offset)&autoplay=1&danmaku=0") else { throw ImportFailure.badURL }
+        return url
     }
 }

@@ -76,11 +76,9 @@ private struct LibraryView: View {
     }
 
     private func play(_ song: Track) {
-        if let link = song.link {
+        if song.link != nil {
             library.pause()
-            if song.embeddedVideoURL != nil {
-                video = VideoSelection(id: song.id, rows: items.filter { $0.embeddedVideoURL != nil })
-            } else { openURL(link) }
+            video = VideoSelection(id: song.id, rows: items.filter { $0.link != nil })
         } else if library.current?.id == song.id {
             library.toggle()
         } else {

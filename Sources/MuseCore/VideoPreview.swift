@@ -163,6 +163,13 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
+extension VideoImport {
+    static func expandShortLink(_ url: URL) async throws -> Address {
+        guard url.scheme == "https", url.host == "b23.tv" else { throw MetadataError.badRedirect }
+        return try await VideoClient().resolve(url)
+    }
+}
+
 private final class VideoClient {
     private let session: URLSession
     init() {

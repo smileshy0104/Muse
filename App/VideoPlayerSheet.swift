@@ -11,13 +11,10 @@ struct VideoPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @MuseState private var selected: UUID?
-    @MuseState private var failed = false
-    @MuseState private var retry = 0
 
     private var index: Int { selection.rows.firstIndex { $0.id == (selected ?? selection.id) } ?? 0 }
     private func show(_ row: Int) {
         guard selection.rows.indices.contains(row) else { return }
-        failed = false
         selected = selection.rows[row].id
     }
 
@@ -25,17 +22,7 @@ struct VideoPlayerSheet: View {
         let track = selection.rows[index]
         NavigationStack {
             VStack(alignment: .leading, spacing: 12) {
-                if let url = track.embeddedVideoURL, !failed {
-                    OfficialPlayer(url: url, failed: $failed).id("\(track.id)-\(retry)")
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .background(.black).clipShape(RoundedRectangle(cornerRadius: 14))
-                } else {
-                    ContentUnavailableView {
-                        Label("播放器加载失败", systemImage: "wifi.exclamationmark")
-                    } actions: {
-                        Button("重新加载") { retry += 1; failed = false }
-                    }
-                }
+                EmbeddedVideo(track: track).id(track.id)
                 HStack {
                     Text(track.title).font(.headline).lineLimit(1)
                     Spacer()
@@ -62,7 +49,7 @@ struct VideoPlayerSheet: View {
             .navigationTitle("B 站播放")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .automatic) {
                     Button("打开原视频", systemImage: "arrow.up.right.square") {
                         if let link = track.link { dismiss(); openURL(link) }
                     }
@@ -72,6 +59,42 @@ struct VideoPlayerSheet: View {
         #if os(macOS)
         .frame(minWidth: 580, idealWidth: 730, minHeight: 610, idealHeight: 740)
         #endif
+    }
+}
+
+// A separate identity per track cancels in-flight short-link resolution on skip or dismissal.
+private struct EmbeddedVideo: View {
+    let track: Track
+    @MuseState private var url: URL?
+    @MuseState private var failed = false
+    @MuseState private var retry = 0
+
+    var body: some View {
+        Group {
+            if failed {
+                ContentUnavailableView {
+                    Label("暂时无法在 Muse 中播放", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(url == nil ? "请检查网络，或在编辑歌曲中换用完整的 B 站视频链接。" : "请检查网络后重试。")
+                } actions: {
+                    Button("重新加载") { url = nil; failed = false; retry += 1 }
+                }
+            } else if let url {
+                OfficialPlayer(url: url, failed: $failed)
+                    .aspectRatio(16 / 9, contentMode: .fit)
+                    .background(.black).clipShape(RoundedRectangle(cornerRadius: 14))
+            } else {
+                ProgressView("正在准备播放…").frame(maxWidth: .infinity, minHeight: 150)
+            }
+        }.task(id: retry) {
+            do {
+                let target = try await track.playerURL()
+                try Task.checkCancellation()
+                url = target
+            } catch {
+                if !Task.isCancelled { failed = true }
+            }
+        }
     }
 }
 

@@ -35,4 +35,7 @@ if ! mv "$app" .build/Muse.app; then
   if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" .build/Muse.app; fi
   exit 1
 fi
+if /usr/bin/pgrep -x Muse >/dev/null; then
+  printf 'Muse 正在运行。请先保存正在编辑的内容，按 ⌘Q 退出旧进程，再打开新版。\n'
+fi
 printf 'Muse %s 已构建。\nopen "%s/.build/Muse.app"\n' "$version" "$PWD"
