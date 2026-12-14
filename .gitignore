@@ -1,0 +1,14 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.m4a
+*.mp3
+*.wav
+*.flac
+*.aac
+*.aiff
+*.caf
