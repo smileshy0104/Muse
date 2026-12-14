@@ -27,17 +27,43 @@ enum Prints {
     }
 }
 
+// Shares album art across rows and player controls. Evict decoded images under pressure.
+private enum ArtworkCache {
+    #if os(macOS)
+    typealias Bitmap = NSImage
+    #else
+    typealias Bitmap = UIImage
+    #endif
+    static let images: NSCache<NSData, Bitmap> = {
+        let cache = NSCache<NSData, Bitmap>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    static func image(_ data: Data) -> Image? {
+        let key = data as NSData
+        let bitmap: Bitmap
+        if let hit = images.object(forKey: key) { bitmap = hit }
+        else {
+            guard let decoded = Bitmap(data: data) else { return nil }
+            bitmap = decoded
+            images.setObject(decoded, forKey: key, cost: data.count + 360 * 360 * 4)
+        }
+        #if os(macOS)
+        return Image(nsImage: bitmap)
+        #else
+        return Image(uiImage: bitmap)
+        #endif
+    }
+}
+
 struct PlaylistArt: View {
     let data: Data?
     let size: CGFloat
     var seed: UUID? = nil
     private var image: Image? {
-        guard let data else { return nil }
-        #if os(macOS)
-        return NSImage(data: data).map { Image(nsImage: $0) }
-        #else
-        return UIImage(data: data).map { Image(uiImage: $0) }
-        #endif
+        data.flatMap(ArtworkCache.image)
     }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: min(size * 0.17, 16), style: .continuous)

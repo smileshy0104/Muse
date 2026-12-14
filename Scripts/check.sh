@@ -82,6 +82,16 @@ run_playback_checks() {
   fi
 }
 run_muse_check playback '队列与本地播放检查' run_playback_checks
+run_reliability_checks() {
+  /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift App/MusicLibrary.swift \
+    "$script_dir/ReliabilityChecks.swift" -o "$report_dir/reliability-checks" || return 1
+  if [[ "${MUSE_NO_AUDIO_OUTPUT:-0}" == 1 ]]; then
+    "$report_dir/reliability-checks" --no-output
+  else
+    "$report_dir/reliability-checks"
+  fi
+}
+run_muse_check reliability '续播、自动备份及大资料库检查' run_reliability_checks
 run_stage_checks() {
   /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift \
     App/{MusicLibrary,LibraryArt,PlaybackBar,PlayerStage,LyricsView,PhoneControls}.swift "$script_dir/StageChecks.swift" \

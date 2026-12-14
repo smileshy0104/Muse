@@ -10,6 +10,7 @@ struct VideoDock: View {
     @MuseState private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var showingQueue = false
+    @MuseState private var reload = 0
 
     var body: some View {
         let rows = library.videoRows
@@ -23,7 +24,7 @@ struct VideoDock: View {
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
             EmbeddedVideo(track: track) { library.videoStarted(track) }
-                .id(track.link).id(track.id).frame(width: playerWidth, height: playerWidth * 9 / 16)
+                .id(track.link).id(track.id).id(reload).frame(width: playerWidth, height: playerWidth * 9 / 16)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -85,7 +86,12 @@ struct VideoDock: View {
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }.navigationTitle("视频队列 · 手动切换")
-                    .toolbar { Button("完成") { showingQueue = false } }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("重新加载当前视频") { showingQueue = false; reload += 1 }
+                        }
+                        ToolbarItem(placement: .confirmationAction) { Button("完成") { showingQueue = false } }
+                    }
             }
             #if os(macOS)
             .frame(width: 440, height: 460)
@@ -122,7 +128,7 @@ private struct EmbeddedVideo: View {
                     Button("重新加载") { url = nil; failed = false; retry += 1 }.buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, failed: $failed, started: started)
+                OfficialPlayer(url: url, failed: $failed, started: started).id(retry)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.task(id: retry) {
             do {
@@ -157,6 +163,14 @@ private struct OfficialPlayer: PlatformWebView {
             if action.targetFrame?.isMainFrame == false || (target?.scheme == "https" && target?.host == "player.bilibili.com") {
                 decisionHandler(.allow)
             } else { decisionHandler(.cancel) }
+        }
+
+        func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+                decisionHandler(.cancel)
+                failed.wrappedValue = true
+            } else { decisionHandler(.allow) }
         }
 
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

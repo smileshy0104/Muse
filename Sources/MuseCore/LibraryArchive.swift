@@ -62,18 +62,40 @@ struct LibraryArchive {
         return Self(envelope.playlists)
     }
 
-    private static func validate(_ lists: [Playlist]) throws {
+    // Internal recovery only: unlike a portable archive, the previous on-device
+    // index may refer to copies still present in this library's own sandbox.
+    static func localBackup(in folder: URL) async throws -> Self {
+        let url = folder.appending(path: "library-previous.json")
+        var lists = try JSONDecoder().decode([Playlist].self, from: Data(contentsOf: url))
+        try validate(lists, local: true)
+        for i in lists.indices {
+            for j in lists[i].tracks.indices {
+                let track = lists[i].tracks[j]
+                if case .file = track.source {
+                    guard let name = track.managedFilename else { throw Failure.invalid }
+                    let file = folder.appending(path: name)
+                    let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                    if values?.isRegularFile != true || values?.isSymbolicLink == true {
+                        lists[i].tracks[j].source = .missingAudio
+                    }
+                }
+            }
+        }
+        return Self(lists)
+    }
+
+    private static func validate(_ lists: [Playlist], local: Bool = false) throws {
         var listIDs = Set<UUID>(), songIDs = Set<UUID>()
-        guard lists.count <= 10000 else { throw Failure.size }
+        guard local || lists.count <= 10000 else { throw Failure.size }
         for list in lists {
             guard listIDs.insert(list.id).inserted, !list.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   validCover(list.cover) else { throw Failure.invalid }
             for song in list.tracks {
                 guard songIDs.insert(song.id).inserted, !song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       validCover(song.cover) else { throw Failure.invalid }
-                guard songIDs.count <= 10000 else { throw Failure.size }
+                guard local || songIDs.count <= 10000 else { throw Failure.size }
                 switch song.source {
-                case .file: throw Failure.invalid
+                case .file: guard local && song.managedFilename != nil else { throw Failure.invalid }
                 case .missingAudio: break
                 case let .video(url, start, end):
                     guard start >= 0, end.map({ $0 > start }) ?? true,
@@ -82,7 +104,7 @@ struct LibraryArchive {
                           canonical.absoluteString == url.absoluteString, start == offset else { throw Failure.invalid }
                 }
                 if let lyrics = song.lyrics {
-                    guard song.needsAudio, (1...5000).contains(lyrics.lines.count) else { throw Failure.invalid }
+                    guard song.link == nil, (1...5000).contains(lyrics.lines.count) else { throw Failure.invalid }
                     var previous = -1, bytes = 0
                     for line in lyrics.lines {
                         bytes += line.text.utf8.count

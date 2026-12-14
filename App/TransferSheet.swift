@@ -25,6 +25,7 @@ struct TransferSheet: View {
     @MuseState private var archive: LibraryArchive?
     @MuseState private var snapshot: [Playlist] = []
     @MuseState private var preferIncoming = false
+    @MuseState private var localBackup = false
     @MuseState private var failure: String?
     @MuseState private var message: String?
 
@@ -48,9 +49,17 @@ struct TransferSheet: View {
                         Text("包含歌单、歌曲信息、收藏、视频链接、封面和歌词。文件未加密，不包含音频文件、文件路径或播放历史。分享前请确认内容。")
                     }
                     if playlistID == nil {
+                        if library.hasLocalBackup {
+                            Section {
+                                Button("预览上一版资料库", systemImage: "clock.arrow.circlepath") { loadPrevious() }
+                                    .disabled(busy)
+                            } header: { Text("本机自动备份") } footer: {
+                                Text("保留上次修改之前的清单，不复制音频。已删除的音频需要重新关联。")
+                            }
+                        }
                         Section {
                             Button("选择 Muse 备份或歌单", systemImage: "square.and.arrow.down") { picking = true }
-                                .disabled(busy)
+                                .disabled(busy || library.readOnly)
                         } header: { Text("导入与合并") } footer: {
                             Text("可通过 iCloud Drive 或隔空投送传递文件。选择后先预览，确认前不会修改资料库。不会自动同步或删除本机歌曲。")
                         }
@@ -75,6 +84,7 @@ struct TransferSheet: View {
                 defer { busy = false }
                 do {
                     let input = try await LibraryArchive.read(result.get())
+                    localBackup = false
                     snapshot = library.lists
                     preferIncoming = false
                     archive = input
@@ -91,6 +101,22 @@ struct TransferSheet: View {
         #if os(macOS)
         .frame(width: 510, height: 550)
         #endif
+    }
+
+    private func loadPrevious() {
+        busy = true
+        message = nil
+        failure = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let input = try await library.previousLibrary()
+                snapshot = library.lists
+                preferIncoming = false
+                localBackup = true
+                archive = input
+            } catch { failure = error.localizedDescription }
+        }
     }
 
     private func export() {
@@ -120,18 +146,39 @@ struct TransferSheet: View {
                 Text("默认保留本机信息。开启后，文件中的歌单名称、歌曲信息、收藏、封面和歌词会覆盖对应记录，包括取消收藏或清空歌词。不会替换音源。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Button(plan.hasChanges ? "确认合并" : "没有可合并的变更") {
-                do {
-                    try library.merge(input, previewedAgainst: snapshot, preferIncoming: preferIncoming)
-                    message = "已新增 \(plan.addedSongs) 首，更新 \(plan.updated) 项。\(plan.missing) 首待关联音频。"
-                    archive = nil
-                    snapshot = []
-                    failure = nil
-                } catch { failure = error.localizedDescription }
-            }.buttonStyle(.borderedProminent).disabled(!plan.hasChanges)
-        } header: { Text("本次变更") }
+            if localBackup && library.readOnly {
+                Text("当前清单无法读取。恢复会保留损坏文件的副本，并以上一版清单重新启用写入。")
+                Button("确认恢复上一版") {
+                    busy = true
+                    Task { @MainActor in
+                        defer { busy = false }
+                        do {
+                            try await library.recoverPrevious(input)
+                            failure = nil
+                            message = "已恢复上一版，原文件已单独保留。"
+                            archive = nil
+                        } catch { failure = error.localizedDescription }
+                    }
+                }.buttonStyle(.borderedProminent).disabled(busy)
+            } else {
+                Button(plan.hasChanges ? "确认合并" : "没有可合并的变更", action: applyMerge)
+                    .buttonStyle(.borderedProminent).disabled(!plan.hasChanges)
+            }
+        } header: { Text(localBackup ? "上一版 · 本次变更" : "本次变更") }
         Section("文件内的歌单") {
             ForEach(input.playlists) { list in LabeledContent(list.name, value: "\(list.tracks.count) 首") }
         }
+    }
+
+    private func applyMerge() {
+        guard let input = archive else { return }
+        let plan = input.plan(against: snapshot, preferIncoming: preferIncoming)
+        do {
+            try library.merge(input, previewedAgainst: snapshot, preferIncoming: preferIncoming)
+            message = "已新增 \(plan.addedSongs) 首，更新 \(plan.updated) 项。\(plan.missing) 首待关联音频。"
+            archive = nil
+            snapshot = []
+            failure = nil
+        } catch { failure = error.localizedDescription }
     }
 }

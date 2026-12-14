@@ -3,7 +3,7 @@ import Foundation
 /// A snapshot of the local rows visible at the time playback started.
 /// Selection is by ID so edits, shuffling and removing earlier rows cannot move it.
 struct PlaybackQueue {
-    enum RepeatMode: String, CaseIterable {
+    enum RepeatMode: String, CaseIterable, Codable {
         case off = "顺序播放", all = "列表循环", one = "单曲循环"
     }
     private var original: [Track] = []
@@ -65,6 +65,38 @@ struct PlaybackQueue {
         guard let current else { return }
         original = [current]
         tracks = [current]
+    }
+
+    // Only store references. Never resurrect deleted songs, old tags or sandbox paths.
+    struct Snapshot: Codable, Equatable {
+        let order: [UUID]
+        let original: [UUID]
+        let selected: UUID
+        let shuffled: Bool
+        let mode: RepeatMode
+    }
+
+    var snapshot: Snapshot? {
+        guard let currentID else { return nil }
+        return Snapshot(order: tracks.map(\.id), original: shuffled ? original.map(\.id) : [],
+                        selected: currentID, shuffled: shuffled, mode: repeatMode)
+    }
+
+    mutating func restore(_ state: Snapshot, available: [UUID: Track], files: Set<String>? = nil) {
+        var seen = Set<UUID>()
+        let valid = state.order.compactMap { id -> Track? in
+            guard let song = available[id], let name = song.managedFilename,
+                  files?.contains(name) != false, seen.insert(id).inserted else { return nil }
+            return song
+        }
+        tracks = valid
+        currentID = seen.contains(state.selected) ? state.selected : valid.first?.id
+        repeatMode = state.mode
+        shuffled = state.shuffled && !valid.isEmpty
+        if shuffled {
+            original = state.original.compactMap { seen.remove($0) != nil ? available[$0] : nil }
+            original.append(contentsOf: valid.filter { seen.contains($0.id) })
+        } else { original = valid }
     }
 
     /// Refresh from the library without silently appending new imports.

@@ -25,6 +25,7 @@ struct LibraryView: View {
     @ObservedObject var library: MusicLibrary
     let phoneLayout: Bool
     @MuseState private var phone = PhoneNavigation()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @MuseState private var section: SectionID? = .home
     @MuseState private var columns = NavigationSplitViewVisibility.automatic
@@ -74,8 +75,8 @@ struct LibraryView: View {
     private func items(_ section: SectionID) -> [Track] {
         switch section {
         case .recent: return library.recentSongs
-        case .liked: return library.songs.filter(\.liked)
-        case .local: return library.songs.filter { $0.link == nil }
+        case .liked: return library.likedSongs
+        case .local: return library.localSongs
         case .list: return playlist(section)?.tracks ?? []
         default: return library.songs
         }
@@ -208,7 +209,7 @@ struct LibraryView: View {
         if section == .library {
             libraryShortcut(.all, icon: "music.note", count: library.songs.count)
             libraryShortcut(.recent, icon: "clock", count: library.recentTrackIDs.count)
-            libraryShortcut(.local, icon: "folder", count: library.songs.filter { $0.link == nil }.count)
+            libraryShortcut(.local, icon: "folder", count: library.localSongs.count)
             heading("我的歌单", .playlists)
             if library.lists.isEmpty { Text("点右上角的加号导入音乐。").foregroundStyle(.secondary) }
             else { grid(library.lists, width: width) }
@@ -368,6 +369,7 @@ struct LibraryView: View {
         #endif
         .onChange(of: library.current?.id) { _, id in if id == nil { immersive = false } }
         .onChange(of: library.video?.id) { _, id in if id != nil { immersive = false } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { library.checkpoint() } }
         .onChange(of: section) { _, _ in search = "" }
         .confirmationDialog("清空最近播放？", isPresented: $clearingHistory, titleVisibility: .visible) {
             Button("清空记录", role: .destructive) { library.clearRecent() }

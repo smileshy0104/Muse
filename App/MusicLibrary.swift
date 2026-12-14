@@ -1,6 +1,9 @@
 import Foundation
 import AVFoundation
 import Combine
+#if os(macOS)
+import AppKit
+#endif
 
 @MainActor
 final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
@@ -20,21 +23,46 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var current: Track? { queue.current }
     var elapsed: TimeInterval { player?.currentTime ?? 0 }
     var duration: TimeInterval { player?.duration ?? 0 }
-    private var readOnly = false
+    private(set) var readOnly = false
+    private var lastGoodIndex: Data?
+    private var previousIndex: URL { folder.appending(path: "library-previous.json") }
+    var hasLocalBackup: Bool { FileManager.default.fileExists(atPath: previousIndex.path) }
+    private var playbackIndex: URL { folder.appending(path: "playback-v1.json") }
+    private struct PlaybackState: Codable, Equatable {
+        let queue: PlaybackQueue.Snapshot
+        let seconds: Double
+        let volume: Float
+        let lastAudibleVolume: Float
+    }
+    private var lastCheckpoint: PlaybackState?
+    private var checkpointTask: Task<Void, Never>?
+    private var checkpointError = false
     private let folder: URL
     private var index: URL { folder.appending(path: "library-v1.json") }
     private var recentIndex: URL { folder.appending(path: "recent-v1.json") }
-    var songs: [Track] { lists.flatMap(\.tracks) }
+    private(set) var songs: [Track] = []
+    private(set) var localSongs: [Track] = []
+    private(set) var likedSongs: [Track] = []
+    private var searchFields: [String] = []
+    private var lastSearch: (query: String, tracks: [Track], playlists: [Playlist])?
     var recentSongs: [Track] { recentTrackIDs.compactMap { tracksByID[$0] } }
     func art(for song: Track) -> Data? { song.cover ?? covers[song.id] }
     func search(_ text: String) -> (tracks: [Track], playlists: [Playlist]) {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return ([], []) }
-        return (songs.filter { [$0.title, $0.artist, $0.album ?? ""].joined(separator: " ").localizedStandardContains(query) },
-                lists.filter { $0.name.localizedStandardContains(query) })
+        if let cached = lastSearch, cached.query == query { return (cached.tracks, cached.playlists) }
+        let tracks = searchFields.indices.compactMap { searchFields[$0].localizedStandardContains(query) ? songs[$0] : nil }
+        let playlists = lists.filter { $0.name.localizedStandardContains(query) }
+        lastSearch = (query, tracks, playlists)
+        return (tracks, playlists)
     }
 
     private func rebuildIndex() {
+        lastSearch = nil
+        songs = lists.flatMap(\.tracks)
+        localSongs = songs.filter { $0.link == nil }
+        likedSongs = songs.filter(\.liked)
+        searchFields = songs.map { $0.title + " " + $0.artist + " " + ($0.album ?? "") }
         tracksByID.removeAll(keepingCapacity: true)
         covers.removeAll(keepingCapacity: true)
         for list in lists {
@@ -48,6 +76,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     init(folder: URL = URL.applicationSupportDirectory.appending(path: "Muse", directoryHint: .isDirectory)) {
         self.folder = folder
         super.init()
+        #if os(macOS)
+        NotificationCenter.default.addObserver(self, selector: #selector(willQuit), name: NSApplication.willTerminateNotification, object: nil)
+        #endif
         #if os(iOS)
         NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: AVAudioSession.interruptionNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification, object: nil)
@@ -55,18 +86,71 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: index.path) {
-                lists = try JSONDecoder().decode([Playlist].self, from: Data(contentsOf: index))
+                let bytes = try Data(contentsOf: index)
+                lists = try JSONDecoder().decode([Playlist].self, from: bytes)
+                lastGoodIndex = bytes
             }
         } catch {
             readOnly = true
-            problem = "无法读取音乐库，已暂停写入以保留原文件。\n\(error.localizedDescription)"
+            let hint = hasLocalBackup ? "可从「＋ → 备份与迁移」预览并恢复上一版。" : ""
+            problem = "无法读取音乐库，已暂停写入以保留原文件。\(hint)\n\(error.localizedDescription)"
             return
         }
         rebuildIndex()
+        restorePlayback()
         // History is disposable. A damaged sidecar must never lock the library.
         if let data = try? Data(contentsOf: recentIndex), let ids = try? JSONDecoder().decode([UUID].self, from: data) {
             var seen = Set<UUID>()
             recentTrackIDs = Array(ids.filter { tracksByID[$0] != nil && seen.insert($0).inserted }.prefix(30))
+        }
+    }
+
+    #if os(macOS)
+    @objc private func willQuit(_ notification: Notification) { checkpoint() }
+    #endif
+
+    private func restorePlayback() {
+        guard let data = try? Data(contentsOf: playbackIndex),
+              let saved = try? JSONDecoder().decode(PlaybackState.self, from: data),
+              saved.seconds.isFinite, saved.seconds >= 0,
+              (0...1).contains(saved.volume), saved.lastAudibleVolume > 0, saved.lastAudibleVolume <= 1 else { return }
+        let files = try? Set(FileManager.default.contentsOfDirectory(atPath: folder.path))
+        queue.restore(saved.queue, available: tracksByID, files: files)
+        lastCheckpoint = saved
+        guard let song = current else { return }
+        volume = saved.volume
+        lastAudibleVolume = saved.lastAudibleVolume
+        load(song, autoplay: false)
+        if song.id == saved.queue.selected, saved.seconds < duration { player?.currentTime = saved.seconds }
+    }
+
+    func checkpoint() {
+        guard !readOnly else { return }
+        do {
+            if let snapshot = queue.snapshot {
+                let saved = PlaybackState(queue: snapshot, seconds: elapsed, volume: volume, lastAudibleVolume: lastAudibleVolume)
+                guard saved != lastCheckpoint else { return }
+                try JSONEncoder().encode(saved).write(to: playbackIndex, options: .atomic)
+                lastCheckpoint = saved
+            } else if lastCheckpoint != nil {
+                if FileManager.default.fileExists(atPath: playbackIndex.path) { try FileManager.default.removeItem(at: playbackIndex) }
+                lastCheckpoint = nil
+            }
+            checkpointError = false
+        } catch {
+            if !checkpointError { problem = "无法保存续播进度，当前播放不受影响。\n\(error.localizedDescription)" }
+            checkpointError = true
+        }
+    }
+
+    private func scheduleCheckpoints() {
+        checkpointTask?.cancel()
+        checkpointTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                guard let self, self.playing else { return }
+                self.checkpoint()
+            }
         }
     }
 
@@ -103,7 +187,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func commit(_ next: [Playlist]) throws {
         if readOnly { throw CocoaError(.fileWriteNoPermission) }
-        try JSONEncoder().encode(next).write(to: index, options: .atomic)
+        let bytes = try JSONEncoder().encode(next)
+        // Rotate only a version we successfully decoded or committed, never an unreadable file.
+        if let lastGoodIndex { try lastGoodIndex.write(to: previousIndex, options: .atomic) }
+        try bytes.write(to: index, options: .atomic)
+        lastGoodIndex = bytes
         lists = next
         rebuildIndex()
         saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })
@@ -114,12 +202,35 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             } else { closeVideo() }
         }
         let previous = queue.currentID
+        let count = queue.tracks.count
         let wasPlaying = playing
         queue.reconcile(songs)
         if previous != queue.currentID {
             stopPlayer()
             if let current { load(current, autoplay: wasPlaying) }
         }
+        if count != queue.tracks.count || previous != queue.currentID { checkpoint() }
+    }
+
+    func previousLibrary() async throws -> LibraryArchive {
+        try await LibraryArchive.localBackup(in: folder)
+    }
+
+    // A broken primary index stays read-only until the user explicitly confirms
+    // recovery. Preserve the damaged bytes separately before replacing it.
+    func recoverPrevious(_ preview: LibraryArchive) async throws {
+        guard readOnly else { throw LibraryArchive.Failure.stale }
+        let backup = try await previousLibrary()
+        guard readOnly, preview.playlists == backup.playlists else { throw LibraryArchive.Failure.stale }
+        if FileManager.default.fileExists(atPath: index.path) {
+            let saved = folder.appending(path: "library-unreadable-\(UUID().uuidString).json")
+            try FileManager.default.copyItem(at: index, to: saved)
+        }
+        readOnly = false
+        do { try commit(backup.playlists) }
+        catch { readOnly = true; throw error }
+        problem = nil
+        restorePlayback()
     }
 
     func merge(_ archive: LibraryArchive, previewedAgainst snapshot: [Playlist], preferIncoming: Bool) throws {
@@ -250,7 +361,6 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             let list = try await Task.detached(priority: .userInitiated) {
                 var copied: [URL] = []
-                var tracks: [Track] = []
                 do {
                     for source in urls {
                         let access = source.startAccessingSecurityScopedResource()
@@ -259,9 +369,10 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                         let copy = destination.appending(path: name)
                         try FileManager.default.copyItem(at: source, to: copy)
                         copied.append(copy)
-                        let fallback = source.deletingPathExtension().lastPathComponent
-                        tracks.append(await Self.localTrack(copy, fallback: fallback))
                     }
+                    // Bound metadata readers and decoded artwork in flight. Completion
+                    // order must not change the file picker's playlist order.
+                    let tracks = await Self.readTracks(copies: copied, originals: urls)
                     return Playlist(name: "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened), tracks: tracks)
                 } catch {
                     for url in copied { try? FileManager.default.removeItem(at: url) }
@@ -270,10 +381,23 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }.value
             if add(list) { return list.id }
             for track in list.tracks {
-                if case .file(let name) = track.source { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
+                if let name = track.managedFilename { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
             }
         } catch { problem = "导入失败，原文件未改动。\n\(error.localizedDescription)" }
         return nil
+    }
+
+    private nonisolated static func readTracks(copies: [URL], originals: [URL]) async -> [Track] {
+        await withTaskGroup(of: (Int, Track).self) { group in
+            var result = [Track?](repeating: nil, count: copies.count)
+            for (i, url) in copies.enumerated() {
+                if i >= 3, let (index, track) = await group.next() { result[index] = track }
+                let fallback = originals[i].deletingPathExtension().lastPathComponent
+                group.addTask { (i, await localTrack(url, fallback: fallback)) }
+            }
+            for await (index, track) in group { result[index] = track }
+            return result.compactMap { $0 }
+        }
     }
 
     private nonisolated static func localTrack(_ url: URL, fallback: String) async -> Track {
@@ -284,7 +408,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 if let data = try? await item.load(.dataValue) { track.cover = CoverThumbnail.make(data) }
                 continue
             }
-            guard let value = try? await item.load(.stringValue) else { continue }
+            guard item.commonKey == .commonKeyTitle || item.commonKey == .commonKeyArtist || item.commonKey == .commonKeyAlbumName,
+                  let value = try? await item.load(.stringValue) else { continue }
             let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             switch item.commonKey {
@@ -318,18 +443,19 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func enqueueNext(_ track: Track) {
         if current == nil { play(track, in: [track]) }
-        else { queue.playNext(track) }
+        else { queue.playNext(track); checkpoint() }
     }
 
-    func removeFromQueue(_ id: UUID) { queue.remove(id) }
-    func clearOthers() { queue.keepCurrent() }
-    func toggleShuffle() { queue.toggleShuffle() }
+    func removeFromQueue(_ id: UUID) { queue.remove(id); checkpoint() }
+    func clearOthers() { queue.keepCurrent(); checkpoint() }
+    func toggleShuffle() { queue.toggleShuffle(); checkpoint() }
     func cycleRepeat() {
         switch queue.repeatMode {
         case .off: queue.repeatMode = .all
         case .all: queue.repeatMode = .one
         case .one: queue.repeatMode = .off
         }
+        checkpoint()
     }
 
     func setVolume(_ value: Float) {
@@ -349,9 +475,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard let player, seconds.isFinite else { return }
         objectWillChange.send()
         player.currentTime = min(max(0, seconds), max(0, player.duration - 0.01))
+        checkpoint()
     }
 
     private func stopPlayer() {
+        checkpointTask?.cancel()
         player?.delegate = nil
         player?.stop()
         player = nil
@@ -368,6 +496,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if video != nil { closeVideo() }
         playing = true
         if let id = current?.id { remember(id) }
+        checkpoint()
+        scheduleCheckpoints()
     }
 
     private func load(_ track: Track, autoplay: Bool = true) {
@@ -377,7 +507,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             let audio = try AVAudioPlayer(contentsOf: folder.appending(path: name))
             audio.volume = volume
             audio.delegate = self
-            guard audio.duration > 0, audio.prepareToPlay() else { throw CocoaError(.fileReadCorruptFile) }
+            guard audio.duration > 0, !autoplay || audio.prepareToPlay() else { throw CocoaError(.fileReadCorruptFile) }
             player = audio
             if autoplay { try resume(audio) }
         } catch {
@@ -387,8 +517,10 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func pause() {
+        checkpointTask?.cancel()
         player?.pause()
         playing = false
+        checkpoint()
     }
 
     func toggle() {
@@ -407,7 +539,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             guard flag else { self.playbackNotice = "音频播放中断，请检查文件。"; return }
             if let next = self.queue.neighbor(forward: true, automatic: true) {
                 self.choose(next)
-            } else { audio.currentTime = 0 }
+            } else {
+                audio.currentTime = 0
+                self.checkpointTask?.cancel()
+                self.checkpoint()
+            }
         }
     }
 
