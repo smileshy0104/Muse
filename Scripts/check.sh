@@ -55,6 +55,14 @@ unset SDKROOT
 printf '系统默认目录  %s\n本次工具链  %s\n' "${selected:-未设置}" "$DEVELOPER_DIR" | /usr/bin/tee -a "$report"
 run_muse_check project 'Xcode 工程语法' /usr/bin/plutil -lint Muse.xcodeproj/project.pbxproj
 
+mac_sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+swift_flags=(-swift-version 5 -parse-as-library -sdk "$mac_sdk" -target "$(/usr/bin/uname -m)-apple-macosx14.0")
+run_import_checks() {
+  /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift App/MusicLibrary.swift \
+    "$script_dir/ImportChecks.swift" -o "$report_dir/import-checks" && "$report_dir/import-checks"
+}
+run_muse_check imports '导入与资料库集成检查' run_import_checks
+
 if [[ -n "$full_xcode" ]]; then
   /usr/bin/xcodebuild -version || true
   if ! /usr/bin/xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
@@ -75,8 +83,6 @@ if [[ -n "$full_xcode" ]]; then
 else
   partial=1
   printf '常用目录中没有找到可用的完整 Xcode，本次执行独立 Swift 检查。\n'
-  mac_sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
-  swift_flags=(-swift-version 5 -parse-as-library -sdk "$mac_sdk" -target "$(/usr/bin/uname -m)-apple-macosx14.0")
   run_muse_smoke() {
     /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift \
       "$script_dir/CoreSmoke.swift" -o "$report_dir/muse-smoke" && "$report_dir/muse-smoke"
@@ -84,7 +90,7 @@ else
   run_muse_check smoke '核心逻辑冒烟检查（不依赖 XCTest）' run_muse_smoke
   run_muse_check typecheck 'Mac 源码类型检查' /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" \
     -module-name Muse -typecheck Sources/MuseCore/*.swift App/*.swift
-  printf '未执行  XCTest、Mac 应用构建、iPhone 模拟器构建。需要完整 Xcode。\n' >> "$report"
+  printf '未执行  XCTest、Xcode Mac 构建、iPhone 模拟器构建。需要完整 Xcode。\n' >> "$report"
   printf '若 Xcode 安装在其他目录，可用 DEVELOPER_DIR="/实际路径/Xcode.app/Contents/Developer" 指定。\n' >> "$report"
 fi
 printf '\n'

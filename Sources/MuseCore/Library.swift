@@ -25,6 +25,14 @@ public struct Track: Codable, Identifiable, Equatable {
         return url
     }
 
+    /// Only files created by the local importer are eligible for playback and cleanup.
+    var managedFilename: String? {
+        guard case let .file(name) = source, !name.contains("/"), !name.contains("\0"),
+              let dot = name.firstIndex(of: "."), UUID(uuidString: String(name[..<dot])) != nil,
+              !name[name.index(after: dot)...].contains(".") else { return nil }
+        return name
+    }
+
     public var positionLabel: String? {
         guard case let .video(url, start, _) = source, url.host != "b23.tv" else { return nil }
         let page = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "p" }?.value ?? "1"
@@ -39,11 +47,13 @@ public struct Playlist: Identifiable, Codable, Equatable {
     public let id: UUID
     public var name: String
     public var tracks: [Track]
+    public var cover: Data?
 
-    public init(name: String, tracks: [Track]) {
+    public init(name: String, tracks: [Track], cover: Data? = nil) {
         id = UUID()
         self.name = name
         self.tracks = tracks
+        self.cover = cover
     }
 }
 
@@ -84,7 +94,15 @@ public enum VideoImport {
         let artist: String
     }
 
-    public static func parse(_ input: String, timestamps: String = "") throws -> [Track] {
+    struct Address {
+        let url: URL
+        let id: String?
+        let page: Int
+        let start: Int
+        let explicitPosition: Bool
+    }
+
+    static func address(_ input: String) throws -> Address {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let bv = #"^BV[A-Za-z0-9]{10}$"#
         let raw: String
@@ -97,12 +115,10 @@ public enum VideoImport {
         guard let parts = URLComponents(string: raw), let host = parts.host?.lowercased(),
               parts.user == nil, parts.password == nil, parts.port == nil else { throw ImportFailure.badURL }
         let pieces = parts.path.split(separator: "/").map(String.init)
-        let hasCues = !timestamps.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if host == "b23.tv" {
             guard pieces.count == 1, pieces[0].range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil,
                   let url = URL(string: "https://b23.tv/" + pieces[0]) else { throw ImportFailure.badURL }
-            if hasCues { throw ImportFailure.shortLink }
-            return [Track(title: "B 站视频", artist: "B 站", source: .video(url, start: 0, end: nil))]
+            return Address(url: url, id: nil, page: 1, start: 0, explicitPosition: false)
         }
         guard ["www.bilibili.com", "m.bilibili.com", "bilibili.com"].contains(host),
               pieces.count == 2, pieces[0] == "video",
@@ -114,10 +130,26 @@ public enum VideoImport {
             return max(minimum, Int(text) ?? minimum)
         }
         let page = parameter("p", minimum: 1)
-        let name = pieces[1] + (page > 1 ? " · P\(page)" : "")
-        let cues = hasCues ? try parseCues(timestamps) : [Cue(seconds: parameter("t", minimum: 0), title: name, artist: "B 站")]
+        let start = parameter("t", minimum: 0)
+        let explicit = start > 0 || parts.queryItems?.contains(where: { $0.name == "p" }) == true
+        guard let url = URL(string: "https://www.bilibili.com/video/\(pieces[1])/") else { throw ImportFailure.badURL }
+        return Address(url: url, id: pieces[1], page: page, start: start, explicitPosition: explicit)
+    }
+
+    public static func parse(_ input: String, timestamps: String = "") throws -> [Track] {
+        try parse(address(input), directory: timestamps)
+    }
+
+    static func parse(_ source: Address, directory: String) throws -> [Track] {
+        let hasCues = !directory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let id = source.id else {
+            if hasCues { throw ImportFailure.shortLink }
+            return [Track(title: "B 站视频", artist: "B 站", source: .video(source.url, start: 0, end: nil))]
+        }
+        let name = id + (source.page > 1 ? " · P\(source.page)" : "")
+        let cues = hasCues ? try parseCues(directory) : [Cue(seconds: source.start, title: name, artist: "B 站")]
         return try cues.enumerated().map { index, cue in
-            let address = "https://www.bilibili.com/video/\(pieces[1])/?p=\(cue.page ?? page)&t=\(cue.seconds)"
+            let address = "\(source.url.absoluteString)?p=\(cue.page ?? source.page)&t=\(cue.seconds)"
             guard let url = URL(string: address) else { throw ImportFailure.badURL }
             let end = cue.page == nil && index + 1 < cues.count ? cues[index + 1].seconds : nil
             return Track(title: cue.title, artist: cue.artist, source: .video(url, start: cue.seconds, end: end))

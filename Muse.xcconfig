@@ -8,7 +8,7 @@ SWIFT_VERSION = 5.0
 PRODUCT_BUNDLE_IDENTIFIER = local.muse.personal
 PRODUCT_NAME = Muse
 CURRENT_PROJECT_VERSION = 1
-MARKETING_VERSION = 0.1.0
+MARKETING_VERSION = 0.2.0
 CODE_SIGN_STYLE = Automatic
 GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_KEY_CFBundleDisplayName = Muse
@@ -16,5 +16,6 @@ INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.music
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphone*] = YES
 INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*] = YES
 ENABLE_APP_SANDBOX[sdk=macosx*] = YES
+ENABLE_OUTGOING_NETWORK_CONNECTIONS[sdk=macosx*] = YES
 ENABLE_USER_SELECTED_FILES[sdk=macosx*] = readonly
 ENABLE_HARDENED_RUNTIME[sdk=macosx*] = YES

@@ -38,6 +38,17 @@ private struct LibraryView: View {
     @MuseState private var showingVideo = false
     @MuseState private var showingFiles = false
     @MuseState private var importing = false
+    @MuseState private var editing: Track?
+    @MuseState private var renameTarget: Playlist?
+    @MuseState private var newName = ""
+    @MuseState private var removal: Removal?
+
+    private struct Removal {
+        let list: Playlist
+        let song: Track?
+        var title: String { song?.title ?? list.name }
+        var hasFiles: Bool { (song.map { [$0] } ?? list.tracks).contains { $0.link == nil } }
+    }
 
     private var selected: Playlist? {
         guard case .some(.list(let id)) = section else { return nil }
@@ -63,6 +74,26 @@ private struct LibraryView: View {
         return tracks.filter { ($0.title + " " + $0.artist).localizedCaseInsensitiveContains(search) }
     }
 
+    private func playlistMenu(_ list: Playlist) -> some View {
+        Group {
+            Button("重命名歌单", systemImage: "pencil") { newName = list.name; renameTarget = list }
+            Button("删除歌单", systemImage: "trash", role: .destructive) { removal = Removal(list: list, song: nil) }
+        }
+    }
+
+    private func playlistHeader(_ list: Playlist) -> some View {
+        HStack(spacing: 16) {
+            PlaylistArt(data: list.cover, size: 88)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(list.name).font(.title3.bold()).lineLimit(2)
+                Text("\(list.tracks.count) 首歌曲").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌单选项")
+        }.padding(.bottom, 10)
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compactColumn) {
             List(selection: $section) {
@@ -73,7 +104,11 @@ private struct LibraryView: View {
                 }
                 Section("我的歌单") {
                     ForEach(library.lists) { list in
-                        Label(list.name, systemImage: "music.note.list").tag(SectionID.list(list.id))
+                        Label {
+                            Text(list.name).lineLimit(1)
+                        } icon: {
+                            PlaylistArt(data: list.cover, size: 26)
+                        }.tag(SectionID.list(list.id)).contextMenu { playlistMenu(list) }
                     }
                 }
             }.navigationTitle("Muse")
@@ -84,6 +119,7 @@ private struct LibraryView: View {
                         SunsetHeader(count: library.songs.count, action: { showingVideo = true })
                         Text("最近添加").font(.title2.bold()).padding(.top, 10)
                     }
+                    if let selected { playlistHeader(selected) }
                     if items.isEmpty {
                         ContentUnavailableView {
                             Label(search.isEmpty ? "这里还没有歌曲" : "未找到歌曲", systemImage: "music.note")
@@ -134,6 +170,24 @@ private struct LibraryView: View {
                 return true
             }
         }
+        .sheet(item: $editing) { track in
+            TrackEditor(track: track, library: library)
+        }
+        .alert("重命名歌单", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } }), presenting: renameTarget) { list in
+            TextField("歌单名称", text: $newName)
+            Button("保存") { library.rename(list, to: newName) }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("从资料库移除「\(removal?.title ?? "")」？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { item in
+            Button(item.song == nil ? "删除歌单及其中的曲目" : "移除歌曲", role: .destructive) {
+                if library.remove(playlistID: item.list.id, trackID: item.song?.id), item.song == nil, selected == nil, section == .list(item.list.id) {
+                    section = .home
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in
+            Text(item.hasFiles ? "同时清理应用内不再使用的音频副本。原始文件会保留。" : "将删除关联的收藏记录，原视频不受影响。")
+        }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             Task { @MainActor in
                 do {
@@ -180,7 +234,57 @@ private struct LibraryView: View {
             Button { library.favorite(song) } label: {
                 Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.pink : Color.secondary).frame(width: 42, height: 42)
             }.buttonStyle(.plain).accessibilityLabel(song.liked ? "取消喜欢" : "喜欢")
+            Menu {
+                Button("编辑歌曲", systemImage: "pencil") { editing = song }
+                if let link = song.link { ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") } }
+                Button("从资料库移除", systemImage: "trash", role: .destructive) {
+                    if let list = library.lists.first(where: { $0.tracks.contains(where: { $0.id == song.id }) }) {
+                        removal = Removal(list: list, song: song)
+                    }
+                }
+            } label: { Image(systemName: "ellipsis").frame(width: 32, height: 40) }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌曲选项")
         }
+    }
+}
+
+private struct TrackEditor: View {
+    let track: Track
+    @ObservedObject var library: MusicLibrary
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var title = ""
+    @MuseState private var artist = ""
+    @MuseState private var link = ""
+    @MuseState private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("歌名", text: $title)
+                TextField("歌手", text: $artist)
+                if track.link != nil {
+                    Section {
+                        TextField("视频链接或 BV 号", text: $link).autocorrectionDisabled()
+                    } header: { Text("替换播放来源") } footer: {
+                        Text("链接失效时可以换源。新链接的分 P 和起点会替代原位置，原有收藏状态保留。")
+                    }
+                }
+                if let failure { Text(failure).foregroundStyle(.red) }
+            }.formStyle(.grouped).navigationTitle("编辑歌曲")
+            .onAppear { title = track.title; artist = track.artist; link = track.link?.absoluteString ?? "" }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        do { try library.update(track, title: title, artist: artist, link: link); dismiss() }
+                        catch { failure = error.localizedDescription }
+                    }.disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 480, height: 350)
+        #endif
     }
 }
 
