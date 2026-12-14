@@ -88,6 +88,11 @@ import AVFoundation
         if CommandLine.arguments.contains("--no-output") { return }
         library.play(a, in: list.tracks)
         try check(library.playing && abs(library.duration - 1.5) < 0.02, "AVAudioPlayer 加载并启动静音 WAV")
+        try check(library.recentSongs == [a], "启动本地播放后记录历史")
+        library.openVideo(video, in: list.tracks)
+        try check(library.videoRows == [video] && !library.playing && library.current == a, "底部视频面板暂停本地播放并保留队列")
+        library.toggle()
+        try check(library.playing && library.video == nil && library.videoRows.isEmpty, "恢复本地播放时关闭视频面板")
         library.pause()
         library.seek(to: 1.16)
         try await Task.sleep(nanoseconds: 400_000_000)
@@ -95,6 +100,7 @@ import AVFoundation
         library.toggle()
         try await waitFor { library.current == b }
         try check(library.current == b && library.playing && library.volume == 0.35, "自然结束触发下一首，跳过视频并保留音量")
+        try check(library.recentSongs == [b, a], "自动连播记录下一首")
         library.step(forward: false)
         library.enqueueNext(c)
         library.step(forward: true)

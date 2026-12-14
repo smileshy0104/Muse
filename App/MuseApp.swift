@@ -10,21 +10,18 @@ typealias MuseState<Value> = SwiftUI.State<Value>
 struct MuseApp: App {
     @StateObject private var library = MusicLibrary()
     var body: some Scene {
-        WindowGroup {
-            LibraryView(library: library)
-                .tint(Color(red: 0.91, green: 0.19, blue: 0.31))
-                #if os(macOS)
-                .frame(minWidth: 800, minHeight: 540)
-                #endif
-        }
         #if os(macOS)
-        .defaultSize(width: 1180, height: 800)
+        Window("Muse", id: "library") {
+            LibraryView(library: library).tint(.muse).frame(minWidth: 800, minHeight: 540)
+        }.defaultSize(width: 1180, height: 800)
+        #else
+        WindowGroup { LibraryView(library: library).tint(.muse) }
         #endif
     }
 }
 
 private enum SectionID: Hashable {
-    case home, liked, local, list(UUID)
+    case home, recent, all, playlists, liked, local, list(UUID)
 }
 
 @MainActor
@@ -38,7 +35,7 @@ private struct LibraryView: View {
     @MuseState private var showingVideo = false
     @MuseState private var showingFiles = false
     @MuseState private var importing = false
-    @MuseState private var video: VideoSelection?
+    @MuseState private var clearingHistory = false
     @MuseState private var editing: Track?
     @MuseState private var renameTarget: Playlist?
     @MuseState private var newName = ""
@@ -57,6 +54,9 @@ private struct LibraryView: View {
     }
     private var title: String {
         switch section {
+        case .recent: return "最近播放"
+        case .all: return "全部歌曲"
+        case .playlists: return "歌单"
         case .liked: return "我喜欢的"
         case .local: return "本地音乐"
         case .some(.list): return selected?.name ?? "歌单"
@@ -64,41 +64,42 @@ private struct LibraryView: View {
         }
     }
     private var items: [Track] {
-        let tracks: [Track]
         switch section {
-        case .liked: tracks = library.songs.filter(\.liked)
-        case .local: tracks = library.songs.filter { $0.link == nil }
-        case .some(.list): tracks = selected?.tracks ?? []
-        default: tracks = library.songs
+        case .recent: return library.recentSongs
+        case .liked: return library.songs.filter(\.liked)
+        case .local: return library.songs.filter { $0.link == nil }
+        case .some(.list): return selected?.tracks ?? []
+        default: return library.songs
         }
-        guard !search.isEmpty else { return tracks }
-        return tracks.filter { ($0.title + " " + $0.artist).localizedCaseInsensitiveContains(search) }
     }
 
-    private func play(_ song: Track) {
+    private func navigate(_ destination: SectionID) {
+        search = ""
+        section = destination
+        compactColumn = .detail
+    }
+
+    private func play(_ song: Track, in items: [Track]) {
         if song.link != nil {
-            library.pause()
-            video = VideoSelection(id: song.id, rows: items.filter { $0.link != nil })
-        } else if library.current?.id == song.id {
+            library.openVideo(song, in: items)
+        } else if library.current?.id == song.id && library.video == nil {
             library.toggle()
         } else {
             library.play(song, in: items, shuffle: library.queue.shuffled)
         }
     }
 
-    @ViewBuilder private var playActions: some View {
-        let local = items.filter { $0.managedFilename != nil }
-        if let first = local.first {
-            HStack(spacing: 12) {
-                Button("播放本地", systemImage: "play.fill") { library.play(first, in: local) }
-                    .buttonStyle(.borderedProminent)
-                Button("随机", systemImage: "shuffle") {
-                    if let item = local.randomElement() { library.play(item, in: local, shuffle: true) }
-                }.buttonStyle(.bordered)
-                Spacer()
-                Text("\(local.count) 首").font(.caption).foregroundStyle(.secondary)
-            }.padding(.bottom, 4)
-        }
+    private func start(_ rows: [Track], shuffle: Bool = false) {
+        guard let first = shuffle ? rows.randomElement() : rows.first else { return }
+        if first.link != nil { library.openVideo(first, in: shuffle ? [first] + rows.filter { $0.id != first.id }.shuffled() : rows) }
+        else { library.play(first, in: rows, shuffle: shuffle) }
+    }
+
+    private func playActions(_ rows: [Track]) -> some View {
+        HStack(spacing: 10) {
+            Button("播放", systemImage: "play.fill") { start(rows) }.buttonStyle(.borderedProminent)
+            Button("随机", systemImage: "shuffle") { start(rows, shuffle: true) }.buttonStyle(.bordered)
+        }.buttonBorderShape(.capsule).controlSize(.large).disabled(rows.isEmpty)
     }
 
     private func playlistMenu(_ list: Playlist) -> some View {
@@ -108,24 +109,121 @@ private struct LibraryView: View {
         }
     }
 
-    private func playlistHeader(_ list: Playlist) -> some View {
-        HStack(spacing: 16) {
-            PlaylistArt(data: list.cover, size: 88)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(list.name).font(.title3.bold()).lineLimit(2)
+    private func playlistHeader(_ list: Playlist, compact: Bool) -> some View {
+        let layout = compact ? AnyLayout(VStackLayout(spacing: 16)) : AnyLayout(HStackLayout(spacing: 26))
+        return layout {
+            PlaylistArt(data: list.displayCover, size: compact ? 158 : 178, seed: list.id)
+                .shadow(color: .black.opacity(0.17), radius: 12, y: 6)
+            VStack(alignment: compact ? .center : .leading, spacing: 12) {
+                Text(list.name).font(.system(size: compact ? 24 : 30, weight: .bold)).lineLimit(3)
                 Text("\(list.tracks.count) 首歌曲").foregroundStyle(.secondary)
+                HStack {
+                    playActions(list.tracks)
+                    Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                        .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌单选项")
+                }
             }
-            Spacer()
-            Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2) }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌单选项")
-        }.padding(.bottom, 10)
+        }.frame(maxWidth: .infinity, alignment: compact ? .center : .leading).padding(.vertical, 16)
+    }
+
+    private func heading(_ name: String, _ destination: SectionID) -> some View {
+        Button { navigate(destination) } label: {
+            HStack(spacing: 6) {
+                Text(name).font(.title2.bold())
+                Image(systemName: "chevron.right").font(.headline).foregroundStyle(.secondary)
+            }
+        }.buttonStyle(.plain).padding(.top, 12)
+    }
+
+    private func grid(_ lists: [Playlist], width: CGFloat) -> some View {
+        let columns = max(2, Int((width + 18) / 174))
+        let size = max(1, (width + 18) / CGFloat(columns) - 18)
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(size), spacing: 18), count: columns), spacing: 24) {
+            ForEach(lists) { list in
+                CoverCard(title: list.name, subtitle: "\(list.tracks.count) 首歌曲", data: list.displayCover, id: list.id, size: size) {
+                    navigate(.list(list.id))
+                }.contextMenu { playlistMenu(list) }
+            }
+        }
+    }
+
+    @ViewBuilder private func home(width: CGFloat, songs: [Track]) -> some View {
+        let featured = library.lists.first { !$0.tracks.isEmpty }
+        Spotlight(playlist: featured, compact: width < 510) {
+            if let featured { start(featured.tracks) } else { showingVideo = true }
+        } browse: {
+            if let featured { navigate(.list(featured.id)) }
+        } addFiles: { showingFiles = true }
+        let recent = library.recentSongs
+        if !recent.isEmpty {
+            heading("最近播放", .recent)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 16) {
+                    ForEach(recent.prefix(10)) { song in
+                        CoverCard(title: song.title, subtitle: song.artist, data: library.art(for: song), id: song.id,
+                                  size: min(178, max(130, (width - 64) / 5))) { play(song, in: recent) }
+                    }
+                }.padding(.vertical, 6)
+            }.scrollIndicators(.hidden)
+        } else if !library.lists.isEmpty {
+            heading("我的歌单", .playlists)
+            grid(Array(library.lists.prefix(max(2, Int((width + 18) / 174)))), width: width)
+        }
+        if !songs.isEmpty {
+            heading("最近添加", .all)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: width > 740 ? 2 : 1), spacing: 0) {
+                ForEach(songs.prefix(8)) { trackRow($0, rows: songs) }
+            }
+        }
+    }
+
+    @ViewBuilder private func content(width: CGFloat) -> some View {
+        let searching = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let results = library.search(search)
+        let rows = searching ? results.tracks : items
+        if !searching && section == .home {
+            home(width: width, songs: rows)
+        } else if !searching && section == .playlists {
+            if library.lists.isEmpty { ContentUnavailableView("还没有歌单", systemImage: "square.stack") }
+            else { grid(library.lists, width: width) }
+        } else {
+            if searching && !results.playlists.isEmpty {
+                Text("歌单").font(.title2.bold())
+                grid(results.playlists, width: width)
+            }
+            if !searching, let selected { playlistHeader(selected, compact: width < 510) }
+            else if !rows.isEmpty {
+                HStack {
+                    playActions(rows)
+                    Spacer()
+                    if !searching && section == .recent {
+                        Button("清空记录") { clearingHistory = true }.buttonStyle(.borderless)
+                    } else { Text("\(rows.count) 首").foregroundStyle(.secondary) }
+                }
+            }
+            if rows.isEmpty && results.playlists.isEmpty {
+                ContentUnavailableView {
+                    Label(searching ? "没有匹配项" : "这里还没有歌曲", systemImage: "music.note")
+                } description: {
+                    Text(searching ? "试试其他歌名、歌手或歌单。" : section == .recent ? "开始播放后，最近听过的歌会出现在这里。" : "从右上角导入音乐，或返回首页浏览歌曲。")
+                }.padding(.top, 24)
+            }
+            ForEach(rows) { trackRow($0, rows: rows) }
+        }
     }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compactColumn) {
             List(selection: $section) {
+                HStack(spacing: 10) {
+                    Prints.mark.resizable().frame(width: 33, height: 33).clipShape(RoundedRectangle(cornerRadius: 9))
+                    Text("Muse").font(.system(size: 24, weight: .bold, design: .rounded))
+                }.foregroundStyle(.primary).padding(.vertical, 12).selectionDisabled()
                 Label("首页", systemImage: "house").tag(SectionID.home)
+                Label("最近播放", systemImage: "clock").tag(SectionID.recent)
                 Section("资料库") {
+                    Label("全部歌曲", systemImage: "music.note").tag(SectionID.all)
+                    Label("歌单", systemImage: "square.stack").tag(SectionID.playlists)
                     Label("我喜欢的", systemImage: "heart").tag(SectionID.liked)
                     Label("本地音乐", systemImage: "folder").tag(SectionID.local)
                 }
@@ -134,33 +232,23 @@ private struct LibraryView: View {
                         Label {
                             Text(list.name).lineLimit(1)
                         } icon: {
-                            PlaylistArt(data: list.cover, size: 26)
+                            PlaylistArt(data: list.displayCover, size: 26, seed: list.id)
                         }.tag(SectionID.list(list.id)).contextMenu { playlistMenu(list) }
                     }
                 }
-            }.navigationTitle("Muse")
+            }.listStyle(.sidebar).environment(\.defaultMinListRowHeight, 39)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
         } detail: {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if section == .home && search.isEmpty {
-                        SunsetHeader(count: library.songs.count, action: { showingVideo = true })
-                        Text("最近添加").font(.title2.bold()).padding(.top, 10)
-                    }
-                    if let selected { playlistHeader(selected) }
-                    if items.isEmpty {
-                        ContentUnavailableView {
-                            Label(search.isEmpty ? "这里还没有歌曲" : "未找到歌曲", systemImage: "music.note")
-                        } description: {
-                            Text(search.isEmpty ? "用右上角的加号导入视频链接或本地音乐。" : "换个歌名或歌手试试。")
-                        }.padding(.top, 36)
-                    } else {
-                        playActions
-                        ForEach(items) { song in trackRow(song) }
-                    }
-                }.padding(22)
+            GeometryReader { proxy in
+                let margin: CGFloat = proxy.size.width > 620 ? 32 : 16
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        content(width: max(1, proxy.size.width - 2 * margin))
+                    }.padding(.horizontal, margin).padding(.vertical, 16)
+                }.id(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? section : nil)
             }
-            .navigationTitle(title)
-            .searchable(text: $search, prompt: "搜索歌名或歌手")
+            .navigationTitle(search.isEmpty ? title : "搜索资料库")
+            .searchable(text: $search, prompt: "搜索歌曲、歌手、专辑或歌单")
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     if importing { ProgressView().controlSize(.small) }
@@ -172,9 +260,18 @@ private struct LibraryView: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .bottom) { PlaybackBar(library: library) }
+        }
+        // NavigationSplitView may replace its entire detail when the selection changes.
+        // Own the player outside it so browsing never tears down the WebKit session.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let track = library.video {
+                VideoDock(library: library, track: track)
+            } else { PlaybackBar(library: library) }
         }
         .onChange(of: section) { _, _ in search = "" }
+        .confirmationDialog("清空最近播放？", isPresented: $clearingHistory, titleVisibility: .visible) {
+            Button("清空记录", role: .destructive) { library.clearRecent() }
+        } message: { Text("不会删除歌曲或更改播放队列。") }
         .sheet(isPresented: $showingVideo) {
             VideoSheet(existing: Set(library.songs.compactMap(\.link))) { list in
                 guard library.add(list) else { return false }
@@ -183,7 +280,6 @@ private struct LibraryView: View {
                 return true
             }
         }
-        .sheet(item: $video) { selection in VideoPlayerSheet(selection: selection) }
         .sheet(item: $editing) { track in
             TrackEditor(track: track, library: library)
         }
@@ -220,32 +316,38 @@ private struct LibraryView: View {
         } message: { Text(library.problem ?? "") }
     }
 
-    private func trackRow(_ song: Track) -> some View {
-        HStack(spacing: 12) {
-            Button { play(song) } label: {
+    private func trackRow(_ song: Track, rows: [Track]) -> some View {
+        let active = (library.video?.id ?? library.current?.id) == song.id
+        let source = song.album ?? (song.link == nil ? "本地" : "B 站")
+        let subtitle = song.artist.isEmpty || song.artist == source ? source : "\(song.artist) · \(source)"
+        return HStack(spacing: 6) {
+            Button { play(song, in: rows) } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: song.link == nil ? "waveform" : "play.rectangle")
-                        .frame(width: 46, height: 46)
-                        .background(.pink.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                        .foregroundStyle(.tint)
+                    PlaylistArt(data: library.art(for: song), size: 46, seed: song.id)
+                        .overlay {
+                            if active {
+                                RoundedRectangle(cornerRadius: 8).fill(.black.opacity(0.44))
+                                Image(systemName: "waveform").foregroundStyle(.white)
+                            }
+                        }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(song.title).font(.headline).lineLimit(1)
-                        Text(song.artist + (song.link == nil ? " · 本地" : " · B 站")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(song.title).font(.headline).lineLimit(1).foregroundStyle(active ? Color.muse : .primary)
+                        Text(subtitle)
+                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                         if let position = song.positionLabel {
                             Text(position).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    if library.current?.id == song.id && library.playing { Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tint) }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             Button { library.favorite(song) } label: {
-                Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.pink : Color.secondary).frame(width: 42, height: 42)
+                Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.muse : Color.secondary).frame(width: 42, height: 42)
             }.buttonStyle(.plain).accessibilityLabel(song.liked ? "取消喜欢" : "喜欢")
             Menu {
                 Button("编辑歌曲", systemImage: "pencil") { editing = song }
                 if let link = song.link {
-                    Button("打开原视频", systemImage: "arrow.up.right.square") { library.pause(); openURL(link) }
+                    Button("打开原视频", systemImage: "arrow.up.right.square") { library.pause(); library.closeVideo(); openURL(link) }
                     ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") }
                 } else if library.current != nil && library.queue.currentID != song.id {
                     Button("下一首播放", systemImage: "text.insert") { library.enqueueNext(song) }
@@ -257,7 +359,7 @@ private struct LibraryView: View {
                 }
             } label: { Image(systemName: "ellipsis").frame(width: 32, height: 40) }
                 .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌曲选项")
-        }
+        }.padding(.vertical, 5).overlay(alignment: .bottom) { Divider().padding(.leading, 58).opacity(0.52) }
     }
 }
 
@@ -298,39 +400,5 @@ private struct TrackEditor: View {
         #if os(macOS)
         .frame(width: 480, height: 350)
         #endif
-    }
-}
-
-private struct SunsetHeader: View {
-    let count: Int
-    let action: () -> Void
-    var body: some View {
-        ZStack(alignment: .leading) {
-            LinearGradient(colors: [Color(red: 0.32, green: 0.30, blue: 0.59), .orange, .pink], startPoint: .top, endPoint: .bottom)
-            Canvas { context, size in
-                let w = size.width, h = size.height
-                context.fill(Path(ellipseIn: CGRect(x: 0.78 * w - 44, y: h * 0.18, width: 88, height: 88)), with: .color(Color(red: 1, green: 0.93, blue: 0.68)))
-                for level in 0..<4 {
-                    let k = CGFloat(level)
-                    var hills = Path()
-                    hills.move(to: CGPoint(x: 0, y: h))
-                    for x in stride(from: CGFloat(0), through: w + 3, by: 3) {
-                        let wave = sin(x / 76 + k) * 18 + cos(x / 27 + 2 * k) * 7
-                        hills.addLine(to: CGPoint(x: x, y: h * (0.55 + 0.105 * k) + wave))
-                    }
-                    hills.addLine(to: CGPoint(x: w, y: h))
-                    hills.closeSubpath()
-                    context.fill(hills, with: .color(Color(red: 0.09, green: 0.09, blue: 0.24).opacity(0.35 + Double(level) * 0.14)))
-                }
-            }
-            LinearGradient(colors: [.black.opacity(0.48), .clear], startPoint: .leading, endPoint: .trailing)
-            VStack(alignment: .leading, spacing: 14) {
-                Label("MUSE", systemImage: "waveform").font(.caption.bold())
-                Text("我的音乐库").font(.largeTitle.bold())
-                Text("\(count) 首歌曲").font(.subheadline)
-                Button("导入 B 站链接", systemImage: "plus", action: action)
-                    .buttonStyle(.borderedProminent).tint(.white).foregroundStyle(.black)
-            }.padding(24).foregroundStyle(.white)
-        }.frame(height: 232).clipShape(RoundedRectangle(cornerRadius: 24))
     }
 }

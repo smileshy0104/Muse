@@ -11,6 +11,9 @@ public struct Track: Codable, Identifiable, Equatable {
     public var artist: String
     public var source: Source
     public var liked: Bool
+    /// Optional metadata extracted from an authorized local audio file.
+    public var album: String?
+    public var cover: Data?
 
     public init(title: String, artist: String, source: Source) {
         id = UUID()

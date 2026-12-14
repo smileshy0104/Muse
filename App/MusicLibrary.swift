@@ -6,6 +6,11 @@ import Combine
 final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var lists: [Playlist] = []
     @Published private(set) var queue = PlaybackQueue()
+    @Published private(set) var recentTrackIDs: [UUID] = []
+    @Published private(set) var video: Track?
+    @Published private(set) var videoRows: [Track] = []
+    private var tracksByID: [UUID: Track] = [:]
+    private var covers: [UUID: Data] = [:]
     @Published private(set) var playing = false
     @Published private(set) var volume: Float = 1
     @Published private(set) var playbackNotice: String?
@@ -18,7 +23,27 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var readOnly = false
     private let folder: URL
     private var index: URL { folder.appending(path: "library-v1.json") }
+    private var recentIndex: URL { folder.appending(path: "recent-v1.json") }
     var songs: [Track] { lists.flatMap(\.tracks) }
+    var recentSongs: [Track] { recentTrackIDs.compactMap { tracksByID[$0] } }
+    func art(for song: Track) -> Data? { song.cover ?? covers[song.id] }
+    func search(_ text: String) -> (tracks: [Track], playlists: [Playlist]) {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return ([], []) }
+        return (songs.filter { [$0.title, $0.artist, $0.album ?? ""].joined(separator: " ").localizedStandardContains(query) },
+                lists.filter { $0.name.localizedStandardContains(query) })
+    }
+
+    private func rebuildIndex() {
+        tracksByID.removeAll(keepingCapacity: true)
+        covers.removeAll(keepingCapacity: true)
+        for list in lists {
+            for track in list.tracks {
+                tracksByID[track.id] = track
+                covers[track.id] = list.cover
+            }
+        }
+    }
 
     init(folder: URL = URL.applicationSupportDirectory.appending(path: "Muse", directoryHint: .isDirectory)) {
         self.folder = folder
@@ -35,13 +60,59 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         } catch {
             readOnly = true
             problem = "无法读取音乐库，已暂停写入以保留原文件。\n\(error.localizedDescription)"
+            return
         }
+        rebuildIndex()
+        // History is disposable. A damaged sidecar must never lock the library.
+        if let data = try? Data(contentsOf: recentIndex), let ids = try? JSONDecoder().decode([UUID].self, from: data) {
+            var seen = Set<UUID>()
+            recentTrackIDs = Array(ids.filter { tracksByID[$0] != nil && seen.insert($0).inserted }.prefix(30))
+        }
+    }
+
+    private func saveRecent(_ ids: [UUID]) {
+        guard !readOnly, ids != recentTrackIDs else { return }
+        recentTrackIDs = ids
+        do { try JSONEncoder().encode(ids).write(to: recentIndex, options: .atomic) }
+        catch { problem = "无法保存最近播放，歌曲仍可播放。\n\(error.localizedDescription)" }
+    }
+
+    private func remember(_ id: UUID) {
+        guard tracksByID[id] != nil else { return }
+        saveRecent([id] + recentTrackIDs.filter { $0 != id }.prefix(29))
+    }
+
+    func clearRecent() { saveRecent([]) }
+
+    func openVideo(_ track: Track, in items: [Track]) {
+        guard track.link != nil, items.contains(where: { $0.id == track.id }) else { return }
+        pause()
+        videoRows = items.filter { $0.link != nil }
+        video = track
+    }
+
+    func videoStarted(_ track: Track) {
+        guard video?.id == track.id, video?.source == track.source else { return }
+        remember(track.id)
+    }
+
+    func closeVideo() {
+        video = nil
+        videoRows = []
     }
 
     private func commit(_ next: [Playlist]) throws {
         if readOnly { throw CocoaError(.fileWriteNoPermission) }
         try JSONEncoder().encode(next).write(to: index, options: .atomic)
         lists = next
+        rebuildIndex()
+        saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })
+        if let id = video?.id {
+            if let updated = tracksByID[id] {
+                video = updated
+                videoRows = videoRows.compactMap { tracksByID[$0.id] }
+            } else { closeVideo() }
+        }
         let previous = queue.currentID
         let wasPlaying = playing
         queue.reconcile(songs)
@@ -132,8 +203,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                         let copy = destination.appending(path: name)
                         try FileManager.default.copyItem(at: source, to: copy)
                         copied.append(copy)
-                        let title = source.deletingPathExtension().lastPathComponent
-                        tracks.append(Track(title: title, artist: "本地音乐", source: .file(name)))
+                        let fallback = source.deletingPathExtension().lastPathComponent
+                        tracks.append(await Self.localTrack(copy, fallback: fallback))
                     }
                     return Playlist(name: "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened), tracks: tracks)
                 } catch {
@@ -147,6 +218,27 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }
         } catch { problem = "导入失败，原文件未改动。\n\(error.localizedDescription)" }
         return nil
+    }
+
+    private nonisolated static func localTrack(_ url: URL, fallback: String) async -> Track {
+        var track = Track(title: fallback, artist: "本地音乐", source: .file(url.lastPathComponent))
+        guard let items = try? await AVURLAsset(url: url).load(.commonMetadata) else { return track }
+        for item in items {
+            if item.commonKey == .commonKeyArtwork {
+                if let data = try? await item.load(.dataValue) { track.cover = CoverThumbnail.make(data) }
+                continue
+            }
+            guard let value = try? await item.load(.stringValue) else { continue }
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            switch item.commonKey {
+            case .commonKeyTitle: track.title = text
+            case .commonKeyArtist: track.artist = text
+            case .commonKeyAlbumName: track.album = text
+            default: break
+            }
+        }
+        return track
     }
 
     func play(_ track: Track, in items: [Track], shuffle: Bool = false) {
@@ -212,7 +304,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         try AVAudioSession.sharedInstance().setActive(true)
         #endif
         guard audio.play() else { throw CocoaError(.fileReadCorruptFile) }
+        if video != nil { closeVideo() }
         playing = true
+        if let id = current?.id { remember(id) }
     }
 
     private func load(_ track: Track, autoplay: Bool = true) {

@@ -214,7 +214,13 @@ private final class VideoClient {
     }
 
     func thumbnail(_ url: URL) async throws -> Data? {
-        let data = try await read(url, limit: 4_000_000)
+        CoverThumbnail.make(try await read(url, limit: 4_000_000))
+    }
+}
+
+enum CoverThumbnail {
+    static func make(_ data: Data) -> Data? {
+        guard data.count <= 8_000_000 else { return nil }
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                         kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceThumbnailMaxPixelSize: 360]

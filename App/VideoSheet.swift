@@ -1,32 +1,4 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-#else
-import UIKit
-#endif
-
-struct PlaylistArt: View {
-    let data: Data?
-    let size: CGFloat
-    private var image: Image? {
-        guard let data else { return nil }
-        #if os(macOS)
-        return NSImage(data: data).map { Image(nsImage: $0) }
-        #else
-        return UIImage(data: data).map { Image(uiImage: $0) }
-        #endif
-    }
-    var body: some View {
-        ZStack {
-            if let image { image.resizable().scaledToFill() }
-            else {
-                LinearGradient(colors: [.indigo, .pink, .orange], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "music.note.list").font(.system(size: size * 0.39)).foregroundStyle(.white)
-            }
-        }.frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: size * 0.19))
-            .accessibilityHidden(true)
-    }
-}
 
 @MainActor
 struct VideoSheet: View {

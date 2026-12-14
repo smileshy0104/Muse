@@ -2,7 +2,7 @@ import SwiftUI
 
 struct PlaybackBar: View {
     @ObservedObject var library: MusicLibrary
-    private let accent = Color(red: 0.91, green: 0.19, blue: 0.31)
+    private let accent = Color.muse
     @MuseState private var showingQueue = false
 
     var body: some View {
@@ -35,7 +35,7 @@ struct PlaybackBar: View {
 
     private func title(_ song: Track) -> some View {
         HStack(spacing: 10) {
-            PlaylistArt(data: library.lists.first(where: { $0.tracks.contains(where: { $0.id == song.id }) })?.cover, size: 42)
+            PlaylistArt(data: library.art(for: song), size: 46, seed: song.id)
             VStack(alignment: .leading, spacing: 3) {
                 Text(song.title).font(.headline).lineLimit(1)
                 Text(song.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)

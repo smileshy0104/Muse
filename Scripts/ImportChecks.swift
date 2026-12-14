@@ -62,7 +62,36 @@ struct ImportChecks {
         try Data([0,1,2]).write(to: original)
         guard let imported = await reloaded.importFiles([original]), let copied = reloaded.songs.first?.managedFilename else { throw Failure.failed("复制本地文件") }
         let file = root.appending(path: copied)
+        try check(reloaded.songs.first?.title == "original" && reloaded.songs.first?.cover == nil, "无元数据回退到文件名")
         try check(FileManager.default.fileExists(atPath: file.path) && reloaded.remove(playlistID: imported) && !FileManager.default.fileExists(atPath: file.path) && FileManager.default.fileExists(atPath: original.path), "删除歌单仅清理托管副本")
         try check(Track(title: "", artist: "", source: .file("../original.wav")).managedFilename == nil, "拒绝资料库以外的文件路径")
+
+        var rows = try VideoImport.parse(bv, timestamps: (1...32).map { "P\($0) 曲目\($0) - Muse" }.joined(separator: "\n"))
+        rows[0].album = "Evening"
+        rows[0].cover = Data([4,5,6])
+        let group = Playlist(name: "月色", tracks: rows, cover: Data([1,2,3]))
+        try check(reloaded.add(group) && reloaded.search("  MUSE  ").tracks.count == 32 && reloaded.search("月色").playlists == [group], "跨歌单搜索歌手和歌单名，忽略大小写及两端空格")
+        try check(reloaded.search("evening").tracks == [rows[0]] && reloaded.search("曲目32").tracks == [rows[31]], "搜索专辑与歌曲")
+        try check(reloaded.art(for: rows[0]) == rows[0].cover && reloaded.art(for: rows[1]) == group.cover, "优先曲目封面，再用歌单封面")
+        reloaded.openVideo(rows[0], in: rows)
+        reloaded.videoStarted(rows[1])
+        try check(reloaded.recentSongs.isEmpty, "加载中或上一首的迟到回调不记为播放")
+        for track in rows {
+            reloaded.openVideo(track, in: rows)
+            reloaded.videoStarted(track)
+        }
+        reloaded.openVideo(rows[2], in: rows)
+        reloaded.videoStarted(rows[2])
+        let saved = MusicLibrary(folder: root)
+        try check(saved.recentSongs == [rows[2]] + rows[3...].reversed() && saved.recentTrackIDs.count == 30, "最近播放限制 30 首，去重置顶，重启恢复顺序")
+        try check(saved.songs.first == rows[0], "带专辑和封面的曲目往返存储")
+        reloaded.favorite(rows[2])
+        try check(reloaded.video?.liked == true && reloaded.videoRows[2].liked, "视频面板和快照同步收藏变化")
+        try check(reloaded.remove(playlistID: group.id, trackID: rows[2].id) && reloaded.video == nil && reloaded.videoRows.isEmpty && !reloaded.recentTrackIDs.contains(rows[2].id), "移除当前视频同时关闭面板并清理历史")
+        reloaded.clearRecent()
+        try check(MusicLibrary(folder: root).recentSongs.isEmpty && reloaded.songs.count == 32, "清空历史不删除歌曲")
+        try Data("broken".utf8).write(to: root.appending(path: "recent-v1.json"))
+        let repaired = MusicLibrary(folder: root)
+        try check(repaired.recentSongs.isEmpty && repaired.songs.count == 32 && repaired.add(legacy), "历史损坏不影响主资料库读写")
     }
 }
