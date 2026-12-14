@@ -12,21 +12,19 @@ struct MuseApp: App {
     var body: some Scene {
         #if os(macOS)
         Window("Muse", id: "library") {
-            LibraryView(library: library).tint(.muse).frame(minWidth: 800, minHeight: 540)
+            LibraryView(library: library, phoneLayout: false).tint(.muse).frame(minWidth: 800, minHeight: 540)
         }.defaultSize(width: 1180, height: 800)
         #else
-        WindowGroup { LibraryView(library: library).tint(.muse) }
+        WindowGroup { LibraryView(library: library, phoneLayout: true).tint(.muse) }
         #endif
     }
 }
 
-private enum SectionID: Hashable {
-    case home, recent, all, playlists, liked, local, list(UUID)
-}
-
 @MainActor
-private struct LibraryView: View {
+struct LibraryView: View {
     @ObservedObject var library: MusicLibrary
+    let phoneLayout: Bool
+    @MuseState private var phone = PhoneNavigation()
     @Environment(\.openURL) private var openURL
     @MuseState private var section: SectionID? = .home
     @MuseState private var columns = NavigationSplitViewVisibility.automatic
@@ -51,35 +49,43 @@ private struct LibraryView: View {
         var hasFiles: Bool { (song.map { [$0] } ?? list.tracks).contains { $0.link == nil } }
     }
 
-    private var selected: Playlist? {
-        guard case .some(.list(let id)) = section else { return nil }
+    private func playlist(_ section: SectionID) -> Playlist? {
+        guard case .list(let id) = section else { return nil }
         return library.lists.first { $0.id == id }
     }
-    private var title: String {
+    private func title(_ section: SectionID) -> String {
         switch section {
+        case .library: return "资料库"
+        case .search: return "搜索"
         case .recent: return "最近播放"
         case .all: return "全部歌曲"
         case .playlists: return "歌单"
         case .liked: return "我喜欢的"
         case .local: return "本地音乐"
-        case .some(.list): return selected?.name ?? "歌单"
+        case .list: return playlist(section)?.name ?? "歌单"
         default: return "首页"
         }
     }
-    private var items: [Track] {
+    private func items(_ section: SectionID) -> [Track] {
         switch section {
         case .recent: return library.recentSongs
         case .liked: return library.songs.filter(\.liked)
         case .local: return library.songs.filter { $0.link == nil }
-        case .some(.list): return selected?.tracks ?? []
+        case .list: return playlist(section)?.tracks ?? []
         default: return library.songs
         }
     }
 
     private func navigate(_ destination: SectionID) {
+        if phoneLayout { phone.path.append(destination); return }
         search = ""
         section = destination
         compactColumn = .detail
+    }
+
+    private func showImport(_ id: UUID) {
+        if phoneLayout { phone.showImport(id) }
+        else { navigate(.list(id)) }
     }
 
     private func play(_ song: Track, in items: [Track]) {
@@ -122,8 +128,11 @@ private struct LibraryView: View {
                 Text("\(list.tracks.count) 首歌曲").foregroundStyle(.secondary)
                 HStack {
                     playActions(list.tracks)
-                    Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2) }
-                        .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌单选项")
+                    Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2).frame(minWidth: 32, minHeight: 44) }
+                        #if os(macOS)
+                        .menuStyle(.borderlessButton)
+                        #endif
+                        .fixedSize().accessibilityLabel("歌单选项")
                 }
             }
         }.frame(maxWidth: .infinity, alignment: compact ? .center : .leading).padding(.vertical, 16)
@@ -180,11 +189,20 @@ private struct LibraryView: View {
         }
     }
 
-    @ViewBuilder private func content(width: CGFloat) -> some View {
-        let searching = !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let results = library.search(search)
-        let rows = searching ? results.tracks : items
-        if !searching && section == .home {
+    @ViewBuilder private func content(width: CGFloat, section: SectionID, query: String) -> some View {
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let results = library.search(query)
+        let rows = searching ? results.tracks : items(section)
+        if section == .library {
+            libraryShortcut(.all, icon: "music.note", count: library.songs.count)
+            libraryShortcut(.recent, icon: "clock", count: library.recentTrackIDs.count)
+            libraryShortcut(.local, icon: "folder", count: library.songs.filter { $0.link == nil }.count)
+            heading("我的歌单", .playlists)
+            if library.lists.isEmpty { Text("点右上角的加号导入音乐。").foregroundStyle(.secondary) }
+            else { grid(library.lists, width: width) }
+        } else if section == .search && !searching {
+            ContentUnavailableView("搜索资料库", systemImage: "magnifyingglass", description: Text("输入歌曲、歌手、专辑或歌单名称。"))
+        } else if !searching && section == .home {
             home(width: width, songs: rows)
         } else if !searching && section == .playlists {
             if library.lists.isEmpty { ContentUnavailableView("还没有歌单", systemImage: "square.stack") }
@@ -194,7 +212,7 @@ private struct LibraryView: View {
                 Text("歌单").font(.title2.bold())
                 grid(results.playlists, width: width)
             }
-            if !searching, let selected { playlistHeader(selected, compact: width < 510) }
+            if !searching, let selected = playlist(section) { playlistHeader(selected, compact: width < 510) }
             else if !rows.isEmpty {
                 HStack {
                     playActions(rows)
@@ -215,7 +233,56 @@ private struct LibraryView: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder private func libraryShortcut(_ page: SectionID, icon: String, count: Int) -> some View {
+        Button { navigate(page) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon).foregroundStyle(Color.muse).frame(width: 24)
+                Text(title(page)).font(.headline)
+                Spacer()
+                Text("\(count)").foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.frame(minHeight: 44).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        Divider().padding(.leading, 36)
+    }
+
+    private func page(_ destination: SectionID) -> some View {
+        let query = !phoneLayout || destination == .search ? search : ""
+        return GeometryReader { proxy in
+            let margin: CGFloat = proxy.size.width > 620 ? 32 : 16
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    content(width: max(1, proxy.size.width - 2 * margin), section: destination, query: query)
+                }.padding(.horizontal, margin).padding(.vertical, 16)
+            }.scrollDismissesKeyboard(.interactively)
+                .id(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? destination : nil)
+        }
+        .navigationTitle(query.isEmpty ? title(destination) : "搜索资料库")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                if importing { ProgressView().controlSize(.small) }
+                else {
+                    Menu {
+                        Button("B 站链接", systemImage: "link") { showingVideo = true }
+                        Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
+                    } label: { Label("导入音乐", systemImage: "plus.circle.fill") }
+                }
+            }
+        }
+    }
+
+    private var phoneBrowser: some View {
+        NavigationStack(path: $phone.path) {
+            Group {
+                if phone.tab == .search {
+                    page(.search).searchable(text: $search, prompt: "歌曲、歌手、专辑或歌单")
+                } else { page(phone.tab.root) }
+            }.navigationDestination(for: SectionID.self) { destination in page(destination) }
+        }.id(phone.tab)
+    }
+
+    #if os(macOS)
+    private var desktopBrowser: some View {
         NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compactColumn) {
             List(selection: $section) {
                 HStack(spacing: 10) {
@@ -242,35 +309,40 @@ private struct LibraryView: View {
             }.listStyle(.sidebar).environment(\.defaultMinListRowHeight, 39)
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
         } detail: {
-            GeometryReader { proxy in
-                let margin: CGFloat = proxy.size.width > 620 ? 32 : 16
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        content(width: max(1, proxy.size.width - 2 * margin))
-                    }.padding(.horizontal, margin).padding(.vertical, 16)
-                }.id(search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? section : nil)
-            }
-            .navigationTitle(search.isEmpty ? title : "搜索资料库")
-            .searchable(text: $search, prompt: "搜索歌曲、歌手、专辑或歌单")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    if importing { ProgressView().controlSize(.small) }
-                    else {
-                        Menu {
-                            Button("B 站链接", systemImage: "link") { showingVideo = true }
-                            Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
-                        } label: { Label("导入音乐", systemImage: "plus.circle.fill") }
-                    }
-                }
-            }
+            page(section ?? .home).searchable(text: $search, prompt: "搜索歌曲、歌手、专辑或歌单")
         }
-        // NavigationSplitView may replace its entire detail when the selection changes.
-        // Own the player outside it so browsing never tears down the WebKit session.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+    }
+    #endif
+
+    @ViewBuilder private var browser: some View {
+        #if os(macOS)
+        if phoneLayout { phoneBrowser } else { desktopBrowser }
+        #else
+        phoneBrowser
+        #endif
+    }
+
+    private var playbackInset: some View {
+        VStack(spacing: phoneLayout ? 6 : 0) {
             if let track = library.video {
-                VideoDock(library: library, track: track)
+                VideoDock(library: library, track: track, phoneLayout: phoneLayout)
+            } else if phoneLayout {
+                if let song = library.current {
+                    PhoneMiniPlayer(library: library, song: song) { immersive = true }
+                }
             } else { PlaybackBar(library: library) { immersive = true } }
+            if phoneLayout { PhoneTabs(selected: phone.tab) { phone.select($0) } }
         }
+    }
+
+    var body: some View {
+        // The player lives outside the navigation tree, even during tab changes.
+        browser.safeAreaInset(edge: .bottom, spacing: 0) { playbackInset }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $immersive) {
+            PhonePlayer(library: library) { immersive = false }
+        }
+        #else
         .disabled(immersive).accessibilityHidden(immersive)
         .overlay {
             if immersive, let song = library.current, library.video == nil {
@@ -279,6 +351,7 @@ private struct LibraryView: View {
             }
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: immersive)
+        #endif
         .onChange(of: library.current?.id) { _, id in if id == nil { immersive = false } }
         .onChange(of: library.video?.id) { _, id in if id != nil { immersive = false } }
         .onChange(of: section) { _, _ in search = "" }
@@ -288,8 +361,7 @@ private struct LibraryView: View {
         .sheet(isPresented: $showingVideo) {
             VideoSheet(existing: Set(library.songs.compactMap(\.link))) { list in
                 guard library.add(list) else { return false }
-                section = .list(list.id)
-                compactColumn = .detail
+                showImport(list.id)
                 return true
             }
         }
@@ -306,8 +378,9 @@ private struct LibraryView: View {
         }
         .confirmationDialog("从资料库移除「\(removal?.title ?? "")」？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { item in
             Button(item.song == nil ? "删除歌单及其中的曲目" : "移除歌曲", role: .destructive) {
-                if library.remove(playlistID: item.list.id, trackID: item.song?.id), item.song == nil, selected == nil, section == .list(item.list.id) {
-                    section = .home
+                if library.remove(playlistID: item.list.id, trackID: item.song?.id), item.song == nil {
+                    phone.removeList(item.list.id)
+                    if section == .list(item.list.id) { section = .home }
                 }
             }
             Button("取消", role: .cancel) {}
@@ -321,8 +394,7 @@ private struct LibraryView: View {
                     importing = true
                     defer { importing = false }
                     if let id = await library.importFiles(urls) {
-                        section = .list(id)
-                        compactColumn = .detail
+                        showImport(id)
                     }
                 } catch { library.problem = error.localizedDescription }
             }
@@ -358,7 +430,7 @@ private struct LibraryView: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             Button { library.favorite(song) } label: {
-                Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.muse : Color.secondary).frame(width: 42, height: 42)
+                Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.muse : Color.secondary).frame(width: 44, height: 44)
             }.buttonStyle(.plain).accessibilityLabel(song.liked ? "取消喜欢" : "喜欢")
             Menu {
                 Button("歌曲信息", systemImage: "info.circle") { info = song }
@@ -374,8 +446,11 @@ private struct LibraryView: View {
                         removal = Removal(list: list, song: song)
                     }
                 }
-            } label: { Image(systemName: "ellipsis").frame(width: 32, height: 40) }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("歌曲选项")
+            } label: { Image(systemName: "ellipsis").frame(width: phoneLayout ? 44 : 32, height: 44) }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                #endif
+                .fixedSize().accessibilityLabel("歌曲选项")
         }.padding(.vertical, 5).overlay(alignment: .bottom) { Divider().padding(.leading, 58).opacity(0.52) }
     }
 }

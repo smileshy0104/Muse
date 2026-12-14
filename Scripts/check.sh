@@ -79,7 +79,7 @@ run_playback_checks() {
 run_muse_check playback '队列与本地播放检查' run_playback_checks
 run_stage_checks() {
   /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift \
-    App/{MusicLibrary,LibraryArt,PlaybackBar,PlayerStage,LyricsView}.swift "$script_dir/StageChecks.swift" \
+    App/{MusicLibrary,LibraryArt,PlaybackBar,PlayerStage,LyricsView,PhoneControls}.swift "$script_dir/StageChecks.swift" \
     -o "$report_dir/stage-checks" || return 1
   if [[ "${MUSE_RENDER_STAGE:-0}" == 1 && "${MUSE_NO_AUDIO_OUTPUT:-0}" != 1 ]]; then
     "$report_dir/stage-checks" --render

@@ -4,6 +4,7 @@ import WebKit
 struct VideoDock: View {
     @ObservedObject var library: MusicLibrary
     let track: Track
+    var phoneLayout = false
     @MuseState private var width: CGFloat = 390
     @Environment(\.openURL) private var openURL
     @MuseState private var expanded = false
@@ -13,8 +14,10 @@ struct VideoDock: View {
     var body: some View {
         let rows = library.videoRows
         let index = rows.firstIndex { $0.id == track.id } ?? 0
-        let stacked = width < 540 || expanded
-        let playerWidth = max(1, min(width - 44, stacked ? 448 : 256))
+        let landscapePhone = phoneLayout && width >= 520
+        let stacked = !landscapePhone && (width < 540 || expanded)
+        let limit: CGFloat = phoneLayout ? (landscapePhone ? 180 : 288) : (stacked ? 448 : 256)
+        let playerWidth = max(1, min(width - 44, limit))
         let artist = track.artist == "B 站" || track.artist.isEmpty ? nil : track.artist
         let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
@@ -39,14 +42,14 @@ struct VideoDock: View {
                     Spacer(minLength: 0)
                     key(track.liked ? "heart.fill" : "heart", track.liked ? "取消喜欢" : "喜欢") { library.favorite(track) }
                         .foregroundStyle(track.liked ? Color.muse : .primary)
-                    if width >= 540 {
+                    if width >= 540 && !phoneLayout {
                         key(expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", expanded ? "缩小" : "放大") { expanded.toggle() }
                     }
                     key("arrow.up.right.square", "打开原视频") {
                         if let url = track.link { library.closeVideo(); openURL(url) }
                     }
                 }
-                if !stacked {
+                if !stacked && !phoneLayout {
                     if rows.indices.contains(index + 1) {
                         Button { select(index + 1) } label: {
                             Label("下一首 · \(rows[index + 1].title)", systemImage: "forward.end.fill")
@@ -59,7 +62,7 @@ struct VideoDock: View {
                 }
             }.padding(.horizontal, 4)
         }
-        .padding(10).playerGlass().padding(12)
+        .padding(phoneLayout ? 6 : 10).playerGlass().padding(.horizontal, 12).padding(.vertical, phoneLayout ? 0 : 12)
         .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: expanded)
         .frame(maxWidth: .infinity)
         .background {
@@ -98,7 +101,7 @@ struct VideoDock: View {
     private func key(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).font(.system(size: 16, weight: .medium))
-                .frame(width: 40, height: 40).contentShape(Rectangle())
+                .frame(width: phoneLayout ? 44 : 40, height: phoneLayout ? 44 : 40).contentShape(Rectangle())
         }.buttonStyle(.plain).help(label).accessibilityLabel(label)
     }
 }

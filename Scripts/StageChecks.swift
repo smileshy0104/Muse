@@ -24,6 +24,27 @@ typealias MuseState<Value> = SwiftUI.State<Value>
                 [rgb.red, rgb.green, rgb.blue].allSatisfy { (0...1).contains($0) }
             }
         }, "取色结果位于 sRGB 分量范围内")
+        var phone = PhoneNavigation()
+        let listID = UUID()
+        try check(phone.tab == .home && phone.path.isEmpty && Set(PhoneTab.allCases.map(\.root)).count == 4, "手机默认首页且四个入口互不重复")
+        phone.path = [.recent]
+        phone.select(.library)
+        phone.path = [.playlists, .list(listID)]
+        phone.select(.home)
+        try check(phone.path == [.recent], "切换标签后保留原浏览路径")
+        phone.select(.home)
+        try check(phone.path.isEmpty, "重复点击标签返回根页面")
+        phone.select(.search)
+        phone.path = [.list(listID)]
+        phone.removeList(listID)
+        try check(phone.path.isEmpty, "删除歌单后退出搜索中的歌单详情")
+        phone.select(.library)
+        try check(phone.path == [.playlists], "删除歌单同步清理其他标签，不丢失上级页面")
+        phone.select(.liked)
+        phone.showImport(listID)
+        try check(phone.tab == .library && phone.path == [.list(listID)], "导入完成直达资料库歌单")
+        try check(PlayerSwipe.accepts(CGSize(width: 5, height: -50), up: true) && PlayerSwipe.accepts(CGSize(width: 3, height: 55), up: false), "上滑展开和下滑收起")
+        try check(!PlayerSwipe.accepts(CGSize(width: 60, height: 45), up: false) && !PlayerSwipe.accepts(CGSize(width: 3, height: 18), up: false) && !PlayerSwipe.accepts(CGSize(width: 1, height: 60), up: true), "忽略斜滑、短滑和逆向手势")
         guard CommandLine.arguments.contains("--render") else { return }
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -50,7 +71,7 @@ typealias MuseState<Value> = SwiftUI.State<Value>
         let before = library.elapsed
         let out = URL(fileURLWithPath: ".build/muse-checks", isDirectory: true)
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        for (w, h) in [(1180, 800), (800, 540), (390, 844), (320, 568)] {
+        for (w, h) in [(1180, 800), (800, 540), (844, 390), (568, 320), (390, 844), (320, 568)] {
             let size = CGSize(width: w, height: h)
             let stage = StageFixture(library: library).frame(width: size.width, height: size.height)
             let host = NSHostingView(rootView: stage)
@@ -89,6 +110,23 @@ typealias MuseState<Value> = SwiftUI.State<Value>
         library.seekToLyric(lyrics.lines[2], trackID: rows[0].id)
         try await Task.sleep(for: .milliseconds(150))
         try check(library.playing && lyrics.activeIndex(at: library.elapsed) == 2, "播放中跳转后继续播放并匹配目标行")
+        for w in [320, 390, 844] {
+            let controls = VStack(spacing: 6) {
+                PhoneMiniPlayer(library: library, song: rows[0]) {}
+                PhoneTabs(selected: .library) { _ in }
+            }.frame(width: CGFloat(w)).background(Color.white).environment(\.colorScheme, .light)
+            let host = NSHostingView(rootView: controls)
+            let size = host.fittingSize
+            try check(size.width == CGFloat(w) && (110...148).contains(size.height), "手机播放与导航栏高度适配 \(w) pt")
+            host.frame = CGRect(origin: .zero, size: size)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { throw Failure.failed("手机播放条渲染") }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: out.appending(path: "phone-\(w).png"))
+            window.contentView = nil
+        }
         try library.setLyrics(nil, for: rows[0].id)
         try check(library.playing && library.current?.lyrics == nil && library.elapsed >= 8, "移除歌词不重载播放器")
     }

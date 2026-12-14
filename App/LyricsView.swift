@@ -144,6 +144,12 @@ struct LyricsView: View {
                                 }
                             }.padding(.vertical, max(0, proxy.size.height / 2 - 26))
                         }.scrollIndicators(.hidden)
+                            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { gesture in
+                                if follow && abs(gesture.translation.height) > abs(gesture.translation.width) { follow = false }
+                            })
+                            .onChange(of: proxy.size) { _, _ in
+                                if follow { center(active, reader: reader) }
+                            }
                             .onChange(of: active, initial: true) { _, id in
                                 if follow { center(id, reader: reader) }
                             }

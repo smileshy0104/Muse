@@ -1,8 +1,8 @@
 # Muse
 
-个人音乐资料库，面向 Mac 和 iPhone。当前为 0.6.0 版 SwiftUI 工程，使用 Apple 系统框架，无需自建后端或第三方包。
+个人音乐资料库，面向 Mac 和 iPhone。当前为 0.7.0 版 SwiftUI 工程，使用 Apple 系统框架，无需自建后端或第三方包。
 
-## 试用 0.6.0
+## 试用 0.7.0
 
 在项目根目录执行以下命令可用 Mac 命令行工具构建并启动本机开发版。若旧版还在运行，先保存编辑内容并按 `⌘Q` 退出。直接打开同名应用会唤回旧进程。
 
@@ -12,6 +12,13 @@ open .build/Muse.app
 ```
 
 该版本使用本地临时签名和 `local.muse.personal.dev` 沙盒。与 Xcode 默认构建的资料库相互独立。生成的应用在 `.build` 下，不随 Git 推送。
+
+## iPhone 导航与播放
+
+- 底部提供「首页、资料库、喜欢、搜索」。每个标签保留自己的导航路径；再次点选当前标签回到该标签首页。资料库可查看全部歌曲、最近播放、本地音乐与歌单。导入完成后进入新歌单。
+- 本地音乐的迷你播放条提供暂停、继续、下一首和进度提示。点封面或歌名，或在标题区上滑，打开全屏播放器。在顶部或封面下滑收起；歌词区的上下拖动用于阅读，不触发收起。拖动歌词可暂停自动跟随，点「回到当前行」恢复。
+- 横屏使用紧凑控制区，B 站仍使用可见的官方播放器。Mac 保留侧栏与完整播放条。
+- 目前已使用 Mac 原生渲染验证手机尺寸布局，不代表已通过 iOS 构建。真机还需验证刘海与灵动岛安全区、键盘弹出、转屏、手势、来电和耳机断开。已有 iOS 音频会话设置，但尚未启用后台音频模式或接入锁屏媒体控制；请勿依赖锁屏续播。
 
 ## 首页与资料库
 
@@ -66,7 +73,7 @@ open .build/Muse.app
 - 在 iPhone 真机上运行时，在 Signing & Capabilities 中选择自己的 Team，根据需要调整 `Muse.xcconfig` 中的 `PRODUCT_BUNDLE_IDENTIFIER`。仓库不包含签名凭据。
 - `bash Scripts/check.sh` 可直接验证当前工程。若已有另一个工程副本，可给脚本传入该副本的根目录。该目录中的应用源码和测试用于验证，独立检查程序来自脚本所在目录。结果在被检查工程 `.build/muse-checks/summary.txt` 中，按项记录通过、失败和未执行。无需重复初始化。
 - 脚本依次检查 `DEVELOPER_DIR`、系统选中的工具链、`/Applications` 和 `~/Applications` 中的 Xcode。自定义路径可用 `DEVELOPER_DIR="/实际路径/Xcode.app/Contents/Developer" bash Scripts/check.sh` 指定。脚本不修改系统级 `xcode-select` 设置。
-- 脚本执行 26 项离线导入与资料库检查、32 项播放检查、16 项歌词检查和 4 项封面取色检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过最后 14 项播放检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
+- 脚本执行 26 项离线导入与资料库检查、32 项播放检查、16 项歌词检查、4 项封面取色和 8 项手机导航与手势检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png` 和 `.build/muse-checks/phone-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过最后 14 项播放检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
 - 安装完整 Xcode 后，首次启动并按提示完成组件安装。安装 iOS 平台支持后重新验证。使用 Swift Package 运行 `swift test` 执行核心 XCTest，Xcode App 方案用于运行和构建。
 
 ## 验收步骤
@@ -102,6 +109,7 @@ P2 微醺星期五 - 橘子电台
 | `App/MuseApp.swift` | 双端入口、资料库、搜索和收藏 |
 | `App/PlaybackBar.swift` | 自适应播放条、共享播放控件、进度和队列管理 |
 | `App/PlayerStage.swift` | 本地沉浸式播放器、玻璃材质和动态封面配色 |
+| `App/PhoneControls.swift` | 手机标签导航、独立路径、迷你播放条与手势判断 |
 | `Scripts/StageChecks.swift` | 离线取色检查、可选 Mac 渲染与播放验证 |
 | `App/LyricsView.swift` | 歌曲信息、歌词文件导入、同步显示和跳转 |
 | `Sources/MuseCore/Lyrics.swift`、`Scripts/LyricChecks.swift` | LRC 解析、时间匹配及独立验证 |
@@ -129,7 +137,7 @@ P2 微醺星期五 - 橘子电台
 | 04 · 首页与资料库 | 0.4 提供底部视频面板、首页精选、全局搜索、最近播放、本地标签与封面 | 切页不中断、关闭后停止、重启后最近播放仍可见 |
 | 05 · 沉浸播放 | 0.5 提供沉浸式本地播放、封面取色、玻璃控制栏和视频队列预览 | 验证窗口尺寸、切歌、收起及辅助功能 |
 | 06 · 歌词与信息 | 0.6 支持本地 LRC 导入、同步高亮、点击跳转和歌曲信息 | 核对歌词时间轴、切歌和无歌词状态 |
-| 07 · iPhone 适配 | 优化手机导航、紧凑播放与触控操作 | 在模拟器与真机验证 |
+| 07 · iPhone 适配 | 0.7 提供底部导航、迷你播放条、全屏播放和横屏紧凑布局 | 待 iOS SDK 构建、模拟器和真机验证 |
 | 后续 · 跨设备与分享 | 先支持歌单导入导出，再评估设备同步、授权文件离线管理和发布方式 | 在另一台设备恢复歌单，分享前排查个人信息与授权范围 |
 
 V1 不对无目录长视频做 AI 识曲，不下载视频。网页原型中的示例数据、歌词、封面和播放效果并未全部迁移到原生应用。

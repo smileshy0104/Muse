@@ -104,11 +104,12 @@ struct PlayerStage: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let wide = proxy.size.width >= 690
-            let margin: CGFloat = wide ? 44 : 16
+            let short = proxy.size.height < 460
+            let wide = proxy.size.width >= 690 || (short && proxy.size.width >= 520)
+            let margin: CGFloat = wide && !short ? 44 : 16
             let available = proxy.size.width - 2 * margin
             let artSize = wide ? min(460, available * 0.45, max(180, proxy.size.height - 136)) : min(340, available, max(128, proxy.size.height - 402))
-            let layout = wide ? AnyLayout(HStackLayout(spacing: 42)) : AnyLayout(VStackLayout(spacing: 18))
+            let layout = wide ? AnyLayout(HStackLayout(spacing: short ? 16 : 42)) : AnyLayout(VStackLayout(spacing: 18))
             VStack(spacing: 0) {
                 HStack {
                     Button(action: collapse) {
@@ -131,7 +132,11 @@ struct PlayerStage: View {
                     Button { queue = true } label: {
                         Image(systemName: "list.bullet").font(.headline).frame(width: 44, height: 44).playerGlass()
                     }.buttonStyle(.plain).accessibilityLabel("播放队列").help("播放队列")
-                }.padding(.horizontal, margin).padding(.vertical, 10)
+                }.padding(.horizontal, margin).padding(.vertical, short ? 3 : 10)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { gesture in
+                        if PlayerSwipe.accepts(gesture.translation, up: false) { collapse() }
+                    })
                 ScrollView {
                     layout {
                         if showLyrics {
@@ -140,15 +145,19 @@ struct PlayerStage: View {
                                        height: max(164, proxy.size.height - (wide ? 112 : 402)))
                         } else {
                             PlaylistArt(data: library.art(for: song), size: max(1, artSize), seed: song.id)
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { gesture in
+                                    if PlayerSwipe.accepts(gesture.translation, up: false) { collapse() }
+                                })
                                 .shadow(color: .black.opacity(0.38), radius: 22, y: 14)
                                 .scaleEffect(library.playing || reduceMotion ? 1 : 0.92)
                                 .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: library.playing)
                                 .id(song.id).transition(.opacity)
                                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: song.id)
                         }
-                        deck.frame(maxWidth: 430)
-                    }.padding(.horizontal, margin).padding(.vertical, 16)
-                        .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - 64))
+                        deck(short: short).frame(maxWidth: 430)
+                    }.padding(.horizontal, margin).padding(.vertical, short ? 4 : 16)
+                        .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - (short ? 50 : 64)))
                 }.scrollBounceBehavior(.basedOnSize)
             }
         }
@@ -175,13 +184,13 @@ struct PlayerStage: View {
         }
     }
 
-    private var deck: some View {
-        VStack(spacing: 18) {
+    private func deck(short: Bool) -> some View {
+        VStack(spacing: short ? 6 : 18) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(song.title).font(.title.bold()).lineLimit(2)
-                    Text(song.artist).font(.title3).foregroundStyle(.white.opacity(0.82)).lineLimit(1)
-                    if let album = song.album { Text(album).font(.subheadline).foregroundStyle(.white.opacity(0.72)).lineLimit(1) }
+                    Text(song.title).font(short ? .headline : .title.bold()).lineLimit(short ? 1 : 2)
+                    Text(song.artist).font(short ? .caption : .title3).foregroundStyle(.white.opacity(0.82)).lineLimit(1)
+                    if !short, let album = song.album { Text(album).font(.subheadline).foregroundStyle(.white.opacity(0.72)).lineLimit(1) }
                 }.id(song.id).transition(.opacity).animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: song.id)
                 Spacer(minLength: 0)
                 Button { library.favorite(song) } label: {
@@ -192,7 +201,7 @@ struct PlayerStage: View {
             if let message = library.playbackNotice {
                 Label(message, systemImage: "exclamationmark.triangle").font(.callout)
             }
-            VStack(spacing: 12) {
+            VStack(spacing: short ? 3 : 12) {
                 SeekBar(library: library, immersive: true).id(song.id)
                 ViewThatFits(in: .horizontal) {
                     Transport(library: library, immersive: true, large: true)
@@ -203,11 +212,11 @@ struct PlayerStage: View {
                     Spacer()
                     Text("\((library.queue.index ?? 0) + 1) / \(library.queue.tracks.count)").font(.caption.monospacedDigit())
                 }
-            }.padding(16)
+            }.padding(short ? 8 : 16)
                 .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 26))
                 .playerGlass()
                 .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(.white.opacity(0.16)).allowsHitTesting(false))
-            if let next = library.queue.neighbor(forward: true, automatic: true) {
+            if !short, let next = library.queue.neighbor(forward: true, automatic: true) {
                 Button { library.choose(next) } label: {
                     HStack {
                         PlaylistArt(data: library.art(for: next), size: 36, seed: next.id)
