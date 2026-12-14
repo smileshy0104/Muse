@@ -36,6 +36,8 @@ private struct LibraryView: View {
     @MuseState private var showingFiles = false
     @MuseState private var importing = false
     @MuseState private var clearingHistory = false
+    @MuseState private var immersive = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var editing: Track?
     @MuseState private var renameTarget: Playlist?
     @MuseState private var newName = ""
@@ -266,8 +268,18 @@ private struct LibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let track = library.video {
                 VideoDock(library: library, track: track)
-            } else { PlaybackBar(library: library) }
+            } else { PlaybackBar(library: library) { immersive = true } }
         }
+        .disabled(immersive).accessibilityHidden(immersive)
+        .overlay {
+            if immersive, let song = library.current, library.video == nil {
+                PlayerStage(library: library, song: song) { immersive = false }
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: immersive)
+        .onChange(of: library.current?.id) { _, id in if id == nil { immersive = false } }
+        .onChange(of: library.video?.id) { _, id in if id != nil { immersive = false } }
         .onChange(of: section) { _, _ in search = "" }
         .confirmationDialog("清空最近播放？", isPresented: $clearingHistory, titleVisibility: .visible) {
             Button("清空记录", role: .destructive) { library.clearRecent() }

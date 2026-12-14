@@ -7,6 +7,7 @@ struct VideoDock: View {
     @MuseState private var width: CGFloat = 390
     @Environment(\.openURL) private var openURL
     @MuseState private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var showingQueue = false
 
     var body: some View {
@@ -14,6 +15,8 @@ struct VideoDock: View {
         let index = rows.firstIndex { $0.id == track.id } ?? 0
         let stacked = width < 540 || expanded
         let playerWidth = max(1, min(width - 44, stacked ? 448 : 256))
+        let artist = track.artist == "B 站" || track.artist.isEmpty ? nil : track.artist
+        let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
             EmbeddedVideo(track: track) { library.videoStarted(track) }
@@ -23,7 +26,7 @@ struct VideoDock: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title).font(.headline).lineLimit(1)
-                        Text([track.artist, "B 站", track.positionLabel].compactMap { $0 }.joined(separator: " · "))
+                        Text(details.joined(separator: " · "))
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -44,14 +47,20 @@ struct VideoDock: View {
                     }
                 }
                 if !stacked {
-                    Text("在视频内播放或暂停，手动切换曲目。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if rows.indices.contains(index + 1) {
+                        Button { select(index + 1) } label: {
+                            Label("下一首 · \(rows[index + 1].title)", systemImage: "forward.end.fill")
+                                .lineLimit(1).font(.callout)
+                        }.buttonStyle(.borderless).help("手动切换至下一首视频")
+                    } else {
+                        Text("在视频内播放或暂停，手动切换曲目。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }.padding(.horizontal, 4)
         }
-        .padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
-        .overlay(RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.32)))
-        .shadow(color: .black.opacity(0.14), radius: 15, y: 4).padding(12)
+        .padding(10).playerGlass().padding(12)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.32), value: expanded)
         .frame(maxWidth: .infinity)
         .background {
             GeometryReader { proxy in
