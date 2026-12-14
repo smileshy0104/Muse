@@ -42,6 +42,8 @@ import AVFoundation
         let fullURL = try await video.playerURL { _ in throw Failure(description: "完整地址不应展开短链") }
         try check(fullURL.absoluteString == "https://player.bilibili.com/player.html?bvid=BV1uT4y1P7CX&p=2&t=15&autoplay=1&danmaku=0", "内嵌播放保留 BV、分 P 和起点")
         try check(try await av.playerURL().query?.hasPrefix("aid=123&") == true, "AV 号使用内嵌播放器")
+        let manual = try await video.playerURL(autoplay: false, danmaku: true)
+        try check(manual.query?.hasSuffix("p=2&t=15&autoplay=0&danmaku=1") == true, "关闭自动播放和开启弹幕不改变分 P、起点")
         let expanded = try await short.playerURL { address in
             guard address.absoluteString == "https://b23.tv/abc" else { throw ImportFailure.badURL }
             return try VideoImport.address("https://www.bilibili.com/video/BV1uT4y1P7CX?p=2&t=15")

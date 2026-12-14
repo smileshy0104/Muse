@@ -4,7 +4,7 @@ import SwiftUI
 struct VideoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("readVideoMetadata") private var online = true
-    @MuseState private var readChapters = true
+    @AppStorage("readVideoChapters") private var readChapters = true
     @MuseState private var link = ""
     @MuseState private var cues = ""
     @MuseState private var name = ""

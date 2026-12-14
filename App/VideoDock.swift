@@ -118,6 +118,8 @@ private struct EmbeddedVideo: View {
     @MuseState private var url: URL?
     @MuseState private var failed = false
     @MuseState private var retry = 0
+    @AppStorage("videoAutoplay") private var autoplay = true
+    @AppStorage("videoDanmaku") private var danmaku = false
 
     var body: some View {
         ZStack {
@@ -132,7 +134,7 @@ private struct EmbeddedVideo: View {
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.task(id: retry) {
             do {
-                let target = try await track.playerURL()
+                let target = try await track.playerURL(autoplay: autoplay, danmaku: danmaku)
                 try Task.checkCancellation()
                 url = target
             } catch { if !Task.isCancelled { failed = true } }

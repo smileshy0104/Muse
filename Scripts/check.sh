@@ -53,7 +53,7 @@ fi
 # Avoid mixing a shell's SDK override with the selected developer directory.
 unset SDKROOT
 printf '系统默认目录  %s\n本次工具链  %s\n' "${selected:-未设置}" "$DEVELOPER_DIR" | /usr/bin/tee -a "$report"
-run_muse_check project 'Xcode 工程语法' /usr/bin/plutil -lint Muse.xcodeproj/project.pbxproj
+run_muse_check project '工程、应用配置与隐私清单语法' /usr/bin/plutil -lint Muse.xcodeproj/project.pbxproj App/Info.plist App/Info-iOS.plist App/PrivacyInfo.xcprivacy
 
 mac_sdk="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
 swift_flags=(-swift-version 5 -parse-as-library -sdk "$mac_sdk" -target "$(/usr/bin/uname -m)-apple-macosx14.0")

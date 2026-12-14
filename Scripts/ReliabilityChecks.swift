@@ -12,12 +12,34 @@ import AVFoundation
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        try testPrivacy(root.appending(path: "privacy"))
         try await testRecovery(root.appending(path: "recovery"))
         try await testBatch(root.appending(path: "batch"))
         try testSearch(root.appending(path: "search"))
         if !CommandLine.arguments.contains("--no-output") {
             try await testPlayback(root.appending(path: "playback"))
         }
+    }
+
+    static func testPrivacy(_ folder: URL) throws {
+        let suite = "Muse.Tests.\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let music = MusicLibrary(folder: folder, preferences: preferences)
+        let rows = try VideoImport.parse("BV1GJ411x7h7", timestamps: "P1 甲\nP2 乙")
+        try check(music.historyEnabled && music.restoreEnabled, "默认保留既有历史和续播行为")
+        guard music.add(Playlist(name: "测试", tracks: rows)) else { throw Failure.failed("临时资料库") }
+        music.openVideo(rows[0], in: rows)
+        music.videoStarted(rows[0])
+        music.setHistoryEnabled(false)
+        music.openVideo(rows[1], in: rows)
+        music.videoStarted(rows[1])
+        try check(music.recentSongs == [rows[0]], "停用历史后不追加也不清除原有记录")
+        try music.setRestoreEnabled(false)
+        let restored = MusicLibrary(folder: folder, preferences: preferences)
+        try check(!restored.historyEnabled && !restored.restoreEnabled, "设置重启后生效")
+        restored.clearRecent()
+        try check(MusicLibrary(folder: folder, preferences: preferences).recentSongs.isEmpty, "关闭历史时也能清空已有记录")
     }
 
     static func testRecovery(_ folder: URL) async throws {
@@ -133,6 +155,11 @@ import AVFoundation
         let file = folder.appending(path: "playback-v1.json")
         let state = try Data(contentsOf: file)
         try check(!String(decoding: state, as: UTF8.self).contains(name), "续播记录不保存音频路径")
+        try library.setRestoreEnabled(false)
+        library.seek(to: 5.6)
+        try check(!FileManager.default.fileExists(atPath: file.path) && library.current?.id == rows[1].id, "关闭续播清除文件且保持当前队列")
+        try library.setRestoreEnabled(true)
+        try check(FileManager.default.fileExists(atPath: file.path), "重新开启续播保存当前进度")
         library.clearRecent()
         let restored = MusicLibrary(folder: folder)
         try check(restored.queue.snapshot == library.queue.snapshot && restored.queue.repeatMode == .all, "重启保留随机队列和循环模式")

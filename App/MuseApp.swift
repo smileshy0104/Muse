@@ -8,12 +8,14 @@ typealias MuseState<Value> = SwiftUI.State<Value>
 @main
 @MainActor
 struct MuseApp: App {
-    @StateObject private var library = MusicLibrary()
+    @StateObject private var playback = SystemPlayback(library: MusicLibrary())
+    private var library: MusicLibrary { playback.library }
     var body: some Scene {
         #if os(macOS)
         Window("Muse", id: "library") {
             LibraryView(library: library, phoneLayout: false).tint(.muse).frame(minWidth: 800, minHeight: 540)
         }.defaultSize(width: 1180, height: 800)
+        Settings { MuseSettings(library: library).tint(.muse) }
         #else
         WindowGroup { LibraryView(library: library, phoneLayout: true).tint(.muse) }
         #endif
@@ -32,6 +34,9 @@ struct LibraryView: View {
     @MuseState private var compactColumn: NavigationSplitViewColumn = .detail
     @MuseState private var search = ""
     @MuseState private var showingVideo = false
+    #if os(iOS)
+    @MuseState private var showingSettings = false
+    #endif
     @MuseState private var showingFiles = false
     @MuseState private var transfer: TransferRequest?
     private struct TransferRequest: Identifiable {
@@ -280,6 +285,11 @@ struct LibraryView: View {
                         Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
                         Divider()
                         Button("备份与迁移", systemImage: "arrow.left.arrow.right") { transfer = TransferRequest(playlistID: nil) }
+                        #if os(macOS)
+                        SettingsLink { Label("设置与关于", systemImage: "gearshape") }
+                        #else
+                        Button("设置与关于", systemImage: "gearshape") { showingSettings = true }
+                        #endif
                     } label: { Label("导入音乐", systemImage: "plus.circle.fill") }
                 }
             }
@@ -354,6 +364,7 @@ struct LibraryView: View {
         // The player lives outside the navigation tree, even during tab changes.
         browser.safeAreaInset(edge: .bottom, spacing: 0) { playbackInset }
         #if os(iOS)
+        .sheet(isPresented: $showingSettings) { MuseSettings(library: library).tint(.muse) }
         .fullScreenCover(isPresented: $immersive) {
             PhonePlayer(library: library) { immersive = false }
         }

@@ -38,6 +38,31 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var checkpointTask: Task<Void, Never>?
     private var checkpointError = false
     private let folder: URL
+    private let preferences: UserDefaults?
+    @Published private(set) var historyEnabled = true
+    @Published private(set) var restoreEnabled = true
+
+    func setHistoryEnabled(_ enabled: Bool) {
+        historyEnabled = enabled
+        preferences?.set(enabled, forKey: "savePlaybackHistory")
+    }
+
+    func setRestoreEnabled(_ enabled: Bool) throws {
+        if !enabled {
+            guard !readOnly else { throw CocoaError(.fileWriteNoPermission) }
+            if FileManager.default.fileExists(atPath: playbackIndex.path) {
+                try FileManager.default.removeItem(at: playbackIndex)
+            }
+            lastCheckpoint = nil
+            checkpointTask?.cancel()
+        }
+        restoreEnabled = enabled
+        preferences?.set(enabled, forKey: "restorePlayback")
+        if enabled {
+            checkpoint()
+            if playing { scheduleCheckpoints() }
+        }
+    }
     private var index: URL { folder.appending(path: "library-v1.json") }
     private var recentIndex: URL { folder.appending(path: "recent-v1.json") }
     private(set) var songs: [Track] = []
@@ -73,9 +98,16 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    init(folder: URL = URL.applicationSupportDirectory.appending(path: "Muse", directoryHint: .isDirectory)) {
+    override convenience init() {
+        self.init(folder: URL.applicationSupportDirectory.appending(path: "Muse", directoryHint: .isDirectory), preferences: .standard)
+    }
+
+    init(folder: URL, preferences: UserDefaults? = nil) {
         self.folder = folder
+        self.preferences = preferences
         super.init()
+        historyEnabled = preferences?.object(forKey: "savePlaybackHistory") as? Bool ?? true
+        restoreEnabled = preferences?.object(forKey: "restorePlayback") as? Bool ?? true
         #if os(macOS)
         NotificationCenter.default.addObserver(self, selector: #selector(willQuit), name: NSApplication.willTerminateNotification, object: nil)
         #endif
@@ -110,7 +142,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     #endif
 
     private func restorePlayback() {
-        guard let data = try? Data(contentsOf: playbackIndex),
+        guard restoreEnabled, let data = try? Data(contentsOf: playbackIndex),
               let saved = try? JSONDecoder().decode(PlaybackState.self, from: data),
               saved.seconds.isFinite, saved.seconds >= 0,
               (0...1).contains(saved.volume), saved.lastAudibleVolume > 0, saved.lastAudibleVolume <= 1 else { return }
@@ -125,7 +157,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func checkpoint() {
-        guard !readOnly else { return }
+        guard restoreEnabled, !readOnly else { return }
         do {
             if let snapshot = queue.snapshot {
                 let saved = PlaybackState(queue: snapshot, seconds: elapsed, volume: volume, lastAudibleVolume: lastAudibleVolume)
@@ -144,6 +176,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func scheduleCheckpoints() {
+        guard restoreEnabled else { return }
         checkpointTask?.cancel()
         checkpointTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -162,7 +195,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func remember(_ id: UUID) {
-        guard tracksByID[id] != nil else { return }
+        guard historyEnabled, tracksByID[id] != nil else { return }
         saveRecent([id] + recentTrackIDs.filter { $0 != id }.prefix(29))
     }
 

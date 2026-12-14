@@ -78,13 +78,14 @@ private struct AmbientBackground: View {
     let playing: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
+    @AppStorage("animateArtwork") private var animateArtwork = true
 
     var body: some View {
         GeometryReader { proxy in
             let radius = max(proxy.size.width, proxy.size.height)
             LinearGradient(colors: [palette.top.color, palette.bottom.color, .black], startPoint: .topLeading, endPoint: .bottomTrailing)
-            TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !playing || reduceMotion || phase != .active)) { time in
-                let t = reduceMotion ? 0 : time.date.timeIntervalSinceReferenceDate / 8
+            TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !playing || !animateArtwork || reduceMotion || phase != .active)) { time in
+                let t = reduceMotion || !animateArtwork ? 0 : time.date.timeIntervalSinceReferenceDate / 8
                 RadialGradient(colors: [palette.glow.color, .clear], center: UnitPoint(x: 0.4 + 0.33 * sin(t), y: 0.45 + 0.3 * cos(t)), startRadius: 0, endRadius: radius * 0.8)
             }
             Color.black.opacity(0.48)
