@@ -7,6 +7,7 @@ struct SongInfo: View {
     let trackID: UUID
     @Environment(\.dismiss) private var dismiss
     @MuseState private var picking = false
+    @MuseState private var attaching = false
     @MuseState private var removing = false
     @MuseState private var loading = false
     @MuseState private var failure: String?
@@ -41,7 +42,17 @@ struct SongInfo: View {
                             }
                         }
                     }
-                    if track.managedFilename != nil { lyricOptions(track) }
+                    if track.needsAudio {
+                        Section {
+                            Button("关联本地音频", systemImage: "folder") {
+                                attaching = true
+                                picking = true
+                            }.disabled(loading)
+                        } header: { Text("待关联音频") } footer: {
+                            Text("备份不含音频。选择对应歌曲的授权文件，Muse 会复制一份并保留原收藏、封面与歌词。")
+                        }
+                    }
+                    if track.link == nil { lyricOptions(track) }
                     else { Text("B 站视频由官方播放器控制，暂不支持同步歌词。").foregroundStyle(.secondary) }
                 } else { Text("歌曲已从资料库移除。") }
             }
@@ -51,14 +62,18 @@ struct SongInfo: View {
             }
         }
         .interactiveDismissDisabled(loading)
-        .fileImporter(isPresented: $picking, allowedContentTypes: [UTType(filenameExtension: "lrc") ?? .data, .plainText]) { result in
+        .fileImporter(isPresented: $picking, allowedContentTypes: attaching ? [.audio] : [UTType(filenameExtension: "lrc") ?? .data, .plainText]) { result in
             loading = true
             Task { @MainActor in
                 defer { loading = false }
                 do {
                     let url = try result.get()
-                    let lyrics = try await Lyrics.read(url)
-                    try library.setLyrics(lyrics, for: trackID)
+                    if attaching {
+                        try await library.attachAudio(url, to: trackID)
+                    } else {
+                        let lyrics = try await Lyrics.read(url)
+                        try library.setLyrics(lyrics, for: trackID)
+                    }
                 } catch CocoaError.userCancelled { }
                 catch { failure = error.localizedDescription }
             }
@@ -69,7 +84,7 @@ struct SongInfo: View {
                 catch { failure = error.localizedDescription }
             }
         } message: { Text("原始歌词文件和音乐文件不会被删除。") }
-        .alert("歌词未更新", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        .alert("歌曲未更新", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("好", role: .cancel) {}
         } message: { Text(failure ?? "") }
         #if os(macOS)
@@ -85,7 +100,7 @@ struct SongInfo: View {
             }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
-                Button(track.lyrics == nil ? "导入 LRC 歌词" : "替换 LRC 歌词", systemImage: "doc.badge.plus") { picking = true }
+                Button(track.lyrics == nil ? "导入 LRC 歌词" : "替换 LRC 歌词", systemImage: "doc.badge.plus") { attaching = false; picking = true }
                 Spacer()
                 if track.lyrics != nil { Button("移除歌词", role: .destructive) { removing = true } }
             }.buttonStyle(.borderless).disabled(loading)

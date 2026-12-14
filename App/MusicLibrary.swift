@@ -122,6 +122,46 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    func merge(_ archive: LibraryArchive, previewedAgainst snapshot: [Playlist], preferIncoming: Bool) throws {
+        guard lists == snapshot else { throw LibraryArchive.Failure.stale }
+        let plan = archive.plan(against: lists, preferIncoming: preferIncoming)
+        if plan.hasChanges { try commit(plan.lists) }
+    }
+
+    func attachAudio(_ source: URL, to id: UUID) async throws {
+        guard tracksByID[id]?.needsAudio == true else { throw LibraryArchive.Failure.stale }
+        let ext = source.pathExtension.lowercased()
+        guard !ext.isEmpty, ext.count <= 12, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+            throw LibraryArchive.Failure.audio
+        }
+        let name = UUID().uuidString + "." + ext
+        let copy = folder.appending(path: name)
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let access = source.startAccessingSecurityScopedResource()
+                defer { if access { source.stopAccessingSecurityScopedResource() } }
+                let properties = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard properties.isRegularFile == true, properties.isSymbolicLink != true else { throw LibraryArchive.Failure.audio }
+                try FileManager.default.copyItem(at: source, to: copy)
+                guard let audio = try? AVAudioPlayer(contentsOf: copy), audio.duration > 0, audio.prepareToPlay() else {
+                    throw LibraryArchive.Failure.audio
+                }
+            }.value
+            try Task.checkCancellation()
+            var next = lists
+            for i in next.indices {
+                guard let j = next[i].tracks.firstIndex(where: { $0.id == id && $0.needsAudio }) else { continue }
+                next[i].tracks[j].source = .file(name)
+                try commit(next)
+                return
+            }
+            throw LibraryArchive.Failure.stale
+        } catch {
+            try? FileManager.default.removeItem(at: copy)
+            throw error
+        }
+    }
+
     func rename(_ list: Playlist, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = lists.firstIndex(where: { $0.id == list.id }) else { return }
@@ -138,7 +178,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         var next = lists
         for i in next.indices {
             guard let j = next[i].tracks.firstIndex(where: { $0.id == id }) else { continue }
-            guard next[i].tracks[j].managedFilename != nil else { throw Lyrics.Failure.unavailable }
+            guard next[i].tracks[j].link == nil else { throw Lyrics.Failure.unavailable }
             next[i].tracks[j].lyrics = lyrics
             try commit(next)
             return

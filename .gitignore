@@ -12,3 +12,8 @@ xcuserdata/
 *.aac
 *.aiff
 *.caf
+*.muse.json
+Muse-*.json
+library-v1.json
+recent-v1.json
+*.lrc

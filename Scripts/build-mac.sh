@@ -29,7 +29,7 @@ plutil -insert CFBundleDevelopmentRegion -string zh-Hans "$info"
 plutil -insert NSPrincipalClass -string NSApplication "$info"
 rights="$stage/Muse.entitlements"
 plutil -create xml1 "$rights"
-for key in app-sandbox network.client files.user-selected.read-only; do
+for key in app-sandbox network.client files.user-selected.read-write; do
   /usr/libexec/PlistBuddy -c "Add :com.apple.security.$key bool true" "$rights"
 done
 codesign --sign - --entitlements "$rights" "$app"

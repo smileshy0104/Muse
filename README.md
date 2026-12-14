@@ -1,8 +1,8 @@
 # Muse
 
-个人音乐资料库，面向 Mac 和 iPhone。当前为 0.7.0 版 SwiftUI 工程，使用 Apple 系统框架，无需自建后端或第三方包。
+个人音乐资料库，面向 Mac 和 iPhone。当前为 0.8.0 版 SwiftUI 工程，使用 Apple 系统框架，无需自建后端或第三方包。
 
-## 试用 0.7.0
+## 试用 0.8.0
 
 在项目根目录执行以下命令可用 Mac 命令行工具构建并启动本机开发版。若旧版还在运行，先保存编辑内容并按 `⌘Q` 退出。直接打开同名应用会唤回旧进程。
 
@@ -12,6 +12,13 @@ open .build/Muse.app
 ```
 
 该版本使用本地临时签名和 `local.muse.personal.dev` 沙盒。与 Xcode 默认构建的资料库相互独立。生成的应用在 `.build` 下，不随 Git 推送。
+
+## 备份与迁移（手动）
+
+1. 选择「＋ → 备份与迁移 → 导出资料库备份」。只传一个歌单时，选歌单「… → 导出歌单」。保存至本机、iCloud Drive，或用隔空投送传递 JSON。Mac 沙盒仅对用户通过系统面板选择的外部文件授予读写权限。
+2. 在另一份 Muse 0.8 或更高版本中选择「＋ → 备份与迁移 → 选择 Muse 备份或歌单」。查看预览后点「确认合并」。这不是自动 iCloud 同步，不传播删除，也不会恢复播放队列或历史。备份仅限 Muse 导出的格式，最大 32 MB、10000 首歌；不是直接复制内部的 `library-v1.json`。
+3. 按歌单与歌曲 ID 合并。默认保留本机修改；可选用文件信息覆盖匹配项的名称、收藏、封面和歌词，包括清空已有值。相同 ID 但不同音源或归属的歌曲会跳过。同歌单中已存在的视频位置会跳过；不同歌单可以包含相同视频。不同设备独立导入的同名歌单或本地音频不会凭名称合并。
+4. 备份包含曲名、歌手、专辑、收藏、封面、歌词及 B 站链接和时间位置，**未加密**。请仅传给可信设备。它不包含本地音频、托管文件路径或播放历史。请另外保留原音频。点击「待关联音频」的歌曲，在歌曲信息页选择「关联本地音频」并手动核对文件；关联成功会复制一份到本机，保留该曲目的 ID、收藏和歌词。旧版本不能识别待关联曲目，请先升级再迁移。
 
 ## iPhone 导航与播放
 
@@ -73,7 +80,7 @@ open .build/Muse.app
 - 在 iPhone 真机上运行时，在 Signing & Capabilities 中选择自己的 Team，根据需要调整 `Muse.xcconfig` 中的 `PRODUCT_BUNDLE_IDENTIFIER`。仓库不包含签名凭据。
 - `bash Scripts/check.sh` 可直接验证当前工程。若已有另一个工程副本，可给脚本传入该副本的根目录。该目录中的应用源码和测试用于验证，独立检查程序来自脚本所在目录。结果在被检查工程 `.build/muse-checks/summary.txt` 中，按项记录通过、失败和未执行。无需重复初始化。
 - 脚本依次检查 `DEVELOPER_DIR`、系统选中的工具链、`/Applications` 和 `~/Applications` 中的 Xcode。自定义路径可用 `DEVELOPER_DIR="/实际路径/Xcode.app/Contents/Developer" bash Scripts/check.sh` 指定。脚本不修改系统级 `xcode-select` 设置。
-- 脚本执行 26 项离线导入与资料库检查、32 项播放检查、16 项歌词检查、4 项封面取色和 8 项手机导航与手势检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png` 和 `.build/muse-checks/phone-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过最后 14 项播放检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
+- 脚本执行 26 项离线导入与资料库检查、23 项备份迁移检查、32 项播放检查、16 项歌词检查、4 项封面取色和 8 项手机导航与手势检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png` 和 `.build/muse-checks/phone-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过最后 14 项播放检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
 - 安装完整 Xcode 后，首次启动并按提示完成组件安装。安装 iOS 平台支持后重新验证。使用 Swift Package 运行 `swift test` 执行核心 XCTest，Xcode App 方案用于运行和构建。
 
 ## 验收步骤
@@ -118,6 +125,8 @@ P2 微醺星期五 - 橘子电台
 | `Sources/MuseCore/PlaybackQueue.swift` | 本地播放顺序、随机与循环、外链播放器地址 |
 | `Scripts/PlaybackChecks.swift` | 本地音频、队列和外链参数检查 |
 | `App/VideoSheet.swift` | 视频链接、目录输入、曲目勾选与改名 |
+| `App/TransferSheet.swift` | 备份导出、文件选择、冲突预览与确认 |
+| `Sources/MuseCore/LibraryArchive.swift`、`Scripts/ArchiveChecks.swift` | 版本化备份、合并规则和临时资料库往返测试 |
 | `App/MusicLibrary.swift` | JSON 保存、本地文件复制、AVAudioPlayer 播放 |
 | `Sources/MuseCore/Library.swift` | 数据模型与链接解析，由 App 和 Swift Package 共享 |
 | `Sources/MuseCore/VideoPreview.swift` | 短链展开、公开信息、分 P、简介时间戳、封面和离线回退 |
@@ -138,6 +147,6 @@ P2 微醺星期五 - 橘子电台
 | 05 · 沉浸播放 | 0.5 提供沉浸式本地播放、封面取色、玻璃控制栏和视频队列预览 | 验证窗口尺寸、切歌、收起及辅助功能 |
 | 06 · 歌词与信息 | 0.6 支持本地 LRC 导入、同步高亮、点击跳转和歌曲信息 | 核对歌词时间轴、切歌和无歌词状态 |
 | 07 · iPhone 适配 | 0.7 提供底部导航、迷你播放条、全屏播放和横屏紧凑布局 | 待 iOS SDK 构建、模拟器和真机验证 |
-| 后续 · 跨设备与分享 | 先支持歌单导入导出，再评估设备同步、授权文件离线管理和发布方式 | 在另一台设备恢复歌单，分享前排查个人信息与授权范围 |
+| 08 · 备份与迁移 | 0.8 提供资料库与单歌单导出、手动合并和本地音频关联 | 两份临时库往返验证；跨设备实测和自动云同步另行验证与开发 |
 
 V1 不对无目录长视频做 AI 识曲，不下载视频。网页原型中的示例数据、歌词、封面和播放效果并未全部迁移到原生应用。

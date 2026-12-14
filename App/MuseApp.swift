@@ -32,6 +32,11 @@ struct LibraryView: View {
     @MuseState private var search = ""
     @MuseState private var showingVideo = false
     @MuseState private var showingFiles = false
+    @MuseState private var transfer: TransferRequest?
+    private struct TransferRequest: Identifiable {
+        let id = UUID()
+        let playlistID: UUID?
+    }
     @MuseState private var importing = false
     @MuseState private var clearingHistory = false
     @MuseState private var immersive = false
@@ -46,7 +51,7 @@ struct LibraryView: View {
         let list: Playlist
         let song: Track?
         var title: String { song?.title ?? list.name }
-        var hasFiles: Bool { (song.map { [$0] } ?? list.tracks).contains { $0.link == nil } }
+        var hasFiles: Bool { (song.map { [$0] } ?? list.tracks).contains { $0.managedFilename != nil } }
     }
 
     private func playlist(_ section: SectionID) -> Playlist? {
@@ -89,7 +94,9 @@ struct LibraryView: View {
     }
 
     private func play(_ song: Track, in items: [Track]) {
-        if song.link != nil {
+        if song.needsAudio {
+            info = song
+        } else if song.link != nil {
             library.openVideo(song, in: items)
         } else if library.current?.id == song.id && library.video == nil {
             library.toggle()
@@ -99,7 +106,11 @@ struct LibraryView: View {
     }
 
     private func start(_ rows: [Track], shuffle: Bool = false) {
-        guard let first = shuffle ? rows.randomElement() : rows.first else { return }
+        let playable = rows.filter { !$0.needsAudio }
+        guard let first = shuffle ? playable.randomElement() : playable.first else {
+            info = rows.first
+            return
+        }
         if first.link != nil { library.openVideo(first, in: shuffle ? [first] + rows.filter { $0.id != first.id }.shuffled() : rows) }
         else { library.play(first, in: rows, shuffle: shuffle) }
     }
@@ -113,6 +124,7 @@ struct LibraryView: View {
 
     private func playlistMenu(_ list: Playlist) -> some View {
         Group {
+            Button("导出歌单", systemImage: "square.and.arrow.up") { transfer = TransferRequest(playlistID: list.id) }
             Button("重命名歌单", systemImage: "pencil") { newName = list.name; renameTarget = list }
             Button("删除歌单", systemImage: "trash", role: .destructive) { removal = Removal(list: list, song: nil) }
         }
@@ -265,6 +277,8 @@ struct LibraryView: View {
                     Menu {
                         Button("B 站链接", systemImage: "link") { showingVideo = true }
                         Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
+                        Divider()
+                        Button("备份与迁移", systemImage: "arrow.left.arrow.right") { transfer = TransferRequest(playlistID: nil) }
                     } label: { Label("导入音乐", systemImage: "plus.circle.fill") }
                 }
             }
@@ -365,6 +379,9 @@ struct LibraryView: View {
                 return true
             }
         }
+        .sheet(item: $transfer) { request in
+            TransferSheet(library: library, playlistID: request.playlistID)
+        }
         .sheet(item: $info) { track in
             SongInfo(library: library, trackID: track.id)
         }
@@ -406,7 +423,7 @@ struct LibraryView: View {
 
     private func trackRow(_ song: Track, rows: [Track]) -> some View {
         let active = (library.video?.id ?? library.current?.id) == song.id
-        let source = song.album ?? (song.link == nil ? "本地" : "B 站")
+        let source = song.needsAudio ? "待关联音频" : (song.album ?? (song.link == nil ? "本地" : "B 站"))
         let subtitle = song.artist.isEmpty || song.artist == source ? source : "\(song.artist) · \(source)"
         return HStack(spacing: 6) {
             Button { play(song, in: rows) } label: {
@@ -438,6 +455,8 @@ struct LibraryView: View {
                 if let link = song.link {
                     Button("打开原视频", systemImage: "arrow.up.right.square") { library.pause(); library.closeVideo(); openURL(link) }
                     ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") }
+                } else if song.needsAudio {
+                    Button("关联本地音频", systemImage: "folder") { info = song }
                 } else if library.current != nil && library.queue.currentID != song.id {
                     Button("下一首播放", systemImage: "text.insert") { library.enqueueNext(song) }
                 }

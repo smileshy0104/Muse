@@ -1,0 +1,107 @@
+import Foundation
+import AVFoundation
+
+@main @MainActor struct ArchiveChecks {
+    enum Failure: Error { case failed(String) }
+    static func check(_ ok: Bool, _ message: String) throws {
+        guard ok else { throw Failure.failed(message) }
+        print("✓ \(message)")
+    }
+
+    // Build malformed fixtures without relying on the production encoder to accept them.
+    struct Fixture: Encodable {
+        let format = "Muse"
+        var version = 1
+        let playlists: [Playlist]
+    }
+    static func reject(_ lists: [Playlist], _ message: String, version: Int = 1) throws {
+        let data = try JSONEncoder().encode(Fixture(version: version, playlists: lists))
+        do { _ = try LibraryArchive.decode(data); throw Failure.failed(message) }
+        catch is LibraryArchive.Failure { print("✓ \(message)") }
+    }
+
+    static func main() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let first = MusicLibrary(folder: root.appending(path: "A"))
+        let destination = root.appending(path: "B")
+        let second = MusicLibrary(folder: destination)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let audio = root.appending(path: "original.wav")
+        do {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000)!
+            buffer.frameLength = buffer.frameCapacity
+            buffer.floatChannelData![0].update(repeating: 0, count: 8000)
+            let file = try AVAudioFile(forWriting: audio, settings: format.settings)
+            try file.write(from: buffer)
+        }
+        guard await first.importFiles([audio]) != nil, let song = first.songs.first,
+              let name = song.managedFilename else { throw Failure.failed("初始化音频") }
+        first.favorite(song)
+        let lyrics = try Lyrics.parse(Data("[00:00]第一行\n[00:00.50]第二行".utf8))
+        try first.setLyrics(lyrics, for: song.id)
+        let tracks = try VideoImport.parse("BV1GJ411x7h7", timestamps: "00:00 甲\n00:15 乙")
+        let cover = CoverThumbnail.make(try Data(contentsOf: URL(fileURLWithPath: "App/Artwork/print1.jpg")))
+        let video = Playlist(name: "视频", tracks: tracks, cover: cover)
+        try check(cover != nil && first.add(video), "创建包含时间戳、封面、收藏与歌词的资料库")
+        let bytes = try LibraryArchive.encode(first.lists)
+        let json = String(decoding: bytes, as: UTF8.self)
+        try check(!json.contains(name) && !json.contains(root.path) && !json.contains("recentTrackIDs"), "备份不含本机文件名、目录或历史记录")
+        let url = root.appending(path: "backup.muse.json")
+        try bytes.write(to: url)
+        let archive = try await LibraryArchive.read(url)
+        let plan = archive.plan(against: second.lists, preferIncoming: false)
+        try check(plan.addedLists == 2 && plan.addedSongs == 3 && plan.missing == 1 && second.lists.isEmpty, "预览只读，区分待关联歌曲")
+        try second.merge(archive, previewedAgainst: [], preferIncoming: false)
+        let restored = MusicLibrary(folder: destination)
+        try check(restored.lists.first == video && restored.lists.map(\.id) == first.lists.map(\.id), "跨资料库保留歌单顺序、ID、视频位置与封面")
+        let missing = restored.track(id: song.id)
+        try check(missing?.needsAudio == true && missing?.liked == true && missing?.lyrics == lyrics, "本地曲目保留身份、收藏与歌词")
+        var queue = PlaybackQueue()
+        queue.start(restored.songs, at: song.id, shuffle: false)
+        try check(queue.tracks.isEmpty, "未关联记录不可进入本地播放队列")
+        try check(!archive.plan(against: second.lists, preferIncoming: true).hasChanges, "重复导入无变化")
+        let stale = second.lists
+        second.favorite(song)
+        do { try second.merge(archive, previewedAgainst: stale, preferIncoming: true); throw Failure.failed("过期预览") }
+        catch LibraryArchive.Failure.stale { print("✓ 拒绝预览后发生变化的合并") }
+        second.rename(video, to: "设备 B")
+        let keep = archive.plan(against: second.lists, preferIncoming: false)
+        try check(keep.conflicts == 2 && !keep.hasChanges && keep.lists == second.lists, "默认保留本机改名和收藏差异")
+        let invalid = root.appending(path: "invalid.wav")
+        try Data([1,2,3]).write(to: invalid)
+        do { try await second.attachAudio(invalid, to: song.id); throw Failure.failed("错误音频") }
+        catch LibraryArchive.Failure.audio {
+            let files = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+            try check(second.track(id: song.id)?.needsAudio == true && !files.contains { $0.hasSuffix(".wav") }, "关联失败回滚副本")
+        }
+        try await second.attachAudio(audio, to: song.id)
+        guard let linked = second.track(id: song.id)?.managedFilename else { throw Failure.failed("关联音频") }
+        try check(linked != name && FileManager.default.fileExists(atPath: destination.appending(path: linked).path), "设备 B 独立复制授权音频")
+        try second.merge(archive, previewedAgainst: second.lists, preferIncoming: true)
+        try check(second.track(id: song.id)?.managedFilename == linked && second.track(id: song.id)?.liked == true && second.lists.first == video, "采用文件信息也保留本机音源")
+        let reverse = try LibraryArchive.decode(LibraryArchive.encode(second.lists))
+        try check(!reverse.plan(against: first.lists, preferIncoming: true).hasChanges, "双向传递不替换设备 A 的音频")
+        var changed = video
+        changed.tracks[0].source = tracks[1].source
+        changed.tracks.append(try VideoImport.parse("BV1GJ411x7h7")[0])
+        let conflict = try LibraryArchive.decode(LibraryArchive.encode([changed])).plan(against: second.lists, preferIncoming: true)
+        try check(conflict.skipped == 2 && !conflict.hasChanges, "跳过同 ID 换源和同歌单重复位置")
+        let single = try LibraryArchive.decode(LibraryArchive.encode([video]))
+        try check(single.playlists == [video] && single.plan(against: second.lists, preferIncoming: false).lists == second.lists, "单歌单导入不删除其他歌单")
+        try reject(first.lists, "拒绝携带设备音频路径的文件")
+        try reject([video, video], "拒绝重复歌单 ID")
+        try reject([video, Playlist(name: "另一首", tracks: tracks)], "拒绝跨歌单重复曲目 ID")
+        try reject([video], "拒绝未知备份版本", version: 2)
+        changed = video
+        changed.tracks[0].source = .video(URL(string: "https://example.org/")!, start: 0, end: nil)
+        try reject([changed], "拒绝非 B 站视频链接")
+        changed = video
+        changed.cover = Data([4,5,6])
+        try reject([changed], "拒绝无效封面")
+        var badSong = missing!
+        badSong.lyrics = Lyrics(lines: [lyrics.lines[0], lyrics.lines[0]])
+        try reject([Playlist(name: "错误歌词", tracks: [badSong])], "拒绝无序或重复时间点")
+        try check(second.remove(playlistID: second.lists.last!.id) && FileManager.default.fileExists(atPath: audio.path) && !FileManager.default.fileExists(atPath: destination.appending(path: linked).path), "删除迁移歌单只清理关联副本，保留原件")
+    }
+}

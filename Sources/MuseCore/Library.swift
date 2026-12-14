@@ -4,6 +4,8 @@ public struct Track: Codable, Identifiable, Equatable {
     public enum Source: Codable, Equatable {
         case video(URL, start: Int, end: Int?)
         case file(String)
+        /// A portable record has metadata but no authority to open a local file.
+        case missingAudio
     }
 
     public let id: UUID
@@ -28,6 +30,8 @@ public struct Track: Codable, Identifiable, Equatable {
         guard case let .video(url, _, _) = source else { return nil }
         return url
     }
+
+    var needsAudio: Bool { source == .missingAudio }
 
     /// Only files created by the local importer are eligible for playback and cleanup.
     var managedFilename: String? {

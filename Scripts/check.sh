@@ -62,6 +62,11 @@ run_import_checks() {
     "$script_dir/ImportChecks.swift" -o "$report_dir/import-checks" && "$report_dir/import-checks"
 }
 run_muse_check imports '导入与资料库集成检查' run_import_checks
+run_archive_checks() {
+  /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift App/MusicLibrary.swift \
+    "$script_dir/ArchiveChecks.swift" -o "$report_dir/archive-checks" && "$report_dir/archive-checks"
+}
+run_muse_check archive '资料库备份、合并与音频关联检查' run_archive_checks
 run_lyric_checks() {
   /usr/bin/xcrun --sdk macosx swiftc "${swift_flags[@]}" Sources/MuseCore/*.swift App/MusicLibrary.swift \
     "$script_dir/LyricChecks.swift" -o "$report_dir/lyric-checks" && "$report_dir/lyric-checks"
