@@ -74,6 +74,23 @@ typealias MuseState<Value> = SwiftUI.State<Value>
             window.contentView = nil
         }
         try check(!library.playing && library.current == rows.last, "收起时保留暂停状态和曲目")
+        let sample = "[00:01]清晨\n[00:04.25]列车驶过\n[00:08]湖面亮起来\n[01:01]超出时长"
+        let lyrics = try Lyrics.parse(Data(sample.utf8))
+        try library.setLyrics(lyrics, for: rows[0].id)
+        try check(library.current == rows.last && library.queue.tracks.first?.lyrics == lyrics, "切歌后导入仍绑定原曲目")
+        library.choose(library.queue.tracks[0])
+        library.pause()
+        library.seekToLyric(lyrics.lines[1], trackID: rows[0].id)
+        try check(!library.playing && abs(library.elapsed - 4.25) < 0.02, "暂停时点击歌词只跳转，不自动播放")
+        library.seekToLyric(lyrics.lines[3], trackID: rows[0].id)
+        library.seekToLyric(lyrics.lines[0], trackID: rows[1].id)
+        try check(abs(library.elapsed - 4.25) < 0.02, "忽略越界时间点及旧曲目的跳转")
+        library.toggle()
+        library.seekToLyric(lyrics.lines[2], trackID: rows[0].id)
+        try await Task.sleep(for: .milliseconds(150))
+        try check(library.playing && lyrics.activeIndex(at: library.elapsed) == 2, "播放中跳转后继续播放并匹配目标行")
+        try library.setLyrics(nil, for: rows[0].id)
+        try check(library.playing && library.current?.lyrics == nil && library.elapsed >= 8, "移除歌词不重载播放器")
     }
 }
 

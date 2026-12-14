@@ -97,6 +97,8 @@ struct PlayerStage: View {
     let song: Track
     let collapse: () -> Void
     @MuseState private var queue = false
+    @MuseState private var showLyrics = false
+    @MuseState private var info: Track?
     @MuseState private var palette = CoverPalette.fallback
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -114,20 +116,36 @@ struct PlayerStage: View {
                     }.buttonStyle(.plain).accessibilityLabel("收起播放器").help("收起播放器")
                         .keyboardShortcut(.cancelAction)
                     Spacer()
-                    Label("正在播放", systemImage: "waveform").font(.subheadline.weight(.semibold))
-                    Spacer()
+                    if wide {
+                        Label("正在播放", systemImage: "waveform").font(.subheadline.weight(.semibold))
+                        Spacer()
+                    }
+                    Button { showLyrics.toggle() } label: {
+                        Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.headline).frame(width: 44, height: 44).playerGlass()
+                    }.buttonStyle(.plain).accessibilityLabel(showLyrics ? "显示封面" : "显示歌词")
+                        .help(showLyrics ? "显示封面" : "显示歌词")
+                    Button { info = song } label: {
+                        Image(systemName: "info.circle").font(.headline).frame(width: 44, height: 44).playerGlass()
+                    }.buttonStyle(.plain).accessibilityLabel("歌曲信息").help("歌曲信息与歌词导入")
                     Button { queue = true } label: {
                         Image(systemName: "list.bullet").font(.headline).frame(width: 44, height: 44).playerGlass()
                     }.buttonStyle(.plain).accessibilityLabel("播放队列").help("播放队列")
                 }.padding(.horizontal, margin).padding(.vertical, 10)
                 ScrollView {
                     layout {
-                        PlaylistArt(data: library.art(for: song), size: max(1, artSize), seed: song.id)
-                            .shadow(color: .black.opacity(0.38), radius: 22, y: 14)
-                            .scaleEffect(library.playing || reduceMotion ? 1 : 0.92)
-                            .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: library.playing)
-                            .id(song.id).transition(.opacity)
-                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: song.id)
+                        if showLyrics {
+                            lyricPanel.id(song.id)
+                                .frame(width: wide ? min(560, available * 0.48) : max(1, available),
+                                       height: max(164, proxy.size.height - (wide ? 112 : 402)))
+                        } else {
+                            PlaylistArt(data: library.art(for: song), size: max(1, artSize), seed: song.id)
+                                .shadow(color: .black.opacity(0.38), radius: 22, y: 14)
+                                .scaleEffect(library.playing || reduceMotion ? 1 : 0.92)
+                                .animation(reduceMotion ? nil : .smooth(duration: 0.4), value: library.playing)
+                                .id(song.id).transition(.opacity)
+                                .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: song.id)
+                        }
                         deck.frame(maxWidth: 430)
                     }.padding(.horizontal, margin).padding(.vertical, 16)
                         .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - 64))
@@ -142,6 +160,19 @@ struct PlayerStage: View {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.65)) { palette = next }
         }
         .sheet(isPresented: $queue) { QueueView(library: library).tint(.muse) }
+        .sheet(item: $info) { track in SongInfo(library: library, trackID: track.id).tint(.muse) }
+    }
+
+    @ViewBuilder private var lyricPanel: some View {
+        if let lyrics = song.lyrics, !lyrics.lines.isEmpty {
+            LyricsView(library: library, trackID: song.id, lyrics: lyrics)
+        } else {
+            VStack(spacing: 14) {
+                Image(systemName: "quote.bubble").font(.largeTitle)
+                Text("这首歌还没有歌词").font(.headline)
+                Button("歌曲信息与歌词导入") { info = song }.buttonStyle(.bordered)
+            }
+        }
     }
 
     private var deck: some View {

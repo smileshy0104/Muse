@@ -130,6 +130,22 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do { try commit(next) } catch { problem = error.localizedDescription }
     }
 
+    func track(id: UUID) -> Track? { tracksByID[id] }
+
+    // Resolve the original selection again after the picker returns. Playback may
+    // have advanced, or other edits may already have been committed.
+    func setLyrics(_ lyrics: Lyrics?, for id: UUID) throws {
+        var next = lists
+        for i in next.indices {
+            guard let j = next[i].tracks.firstIndex(where: { $0.id == id }) else { continue }
+            guard next[i].tracks[j].managedFilename != nil else { throw Lyrics.Failure.unavailable }
+            next[i].tracks[j].lyrics = lyrics
+            try commit(next)
+            return
+        }
+        throw Lyrics.Failure.unavailable
+    }
+
     func update(_ track: Track, title: String, artist: String, link: String) throws {
         var next = lists
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -283,6 +299,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player?.volume = volume
     }
     func toggleMute() { setVolume(volume > 0 ? 0 : lastAudibleVolume) }
+
+    func seekToLyric(_ line: Lyrics.Line, trackID: UUID) {
+        guard video == nil, current?.id == trackID, line.seconds >= 0, line.seconds < duration else { return }
+        seek(to: line.seconds)
+    }
 
     func seek(to seconds: TimeInterval) {
         guard let player, seconds.isFinite else { return }

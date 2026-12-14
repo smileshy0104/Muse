@@ -39,6 +39,7 @@ private struct LibraryView: View {
     @MuseState private var immersive = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var editing: Track?
+    @MuseState private var info: Track?
     @MuseState private var renameTarget: Playlist?
     @MuseState private var newName = ""
     @MuseState private var removal: Removal?
@@ -292,6 +293,9 @@ private struct LibraryView: View {
                 return true
             }
         }
+        .sheet(item: $info) { track in
+            SongInfo(library: library, trackID: track.id)
+        }
         .sheet(item: $editing) { track in
             TrackEditor(track: track, library: library)
         }
@@ -357,6 +361,7 @@ private struct LibraryView: View {
                 Image(systemName: song.liked ? "heart.fill" : "heart").foregroundStyle(song.liked ? Color.muse : Color.secondary).frame(width: 42, height: 42)
             }.buttonStyle(.plain).accessibilityLabel(song.liked ? "取消喜欢" : "喜欢")
             Menu {
+                Button("歌曲信息", systemImage: "info.circle") { info = song }
                 Button("编辑歌曲", systemImage: "pencil") { editing = song }
                 if let link = song.link {
                     Button("打开原视频", systemImage: "arrow.up.right.square") { library.pause(); library.closeVideo(); openURL(link) }

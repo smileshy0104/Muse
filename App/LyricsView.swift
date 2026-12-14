@@ -1,0 +1,160 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// The sheet stays bound to the song that opened it, even if the queue advances.
+struct SongInfo: View {
+    @ObservedObject var library: MusicLibrary
+    let trackID: UUID
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var picking = false
+    @MuseState private var removing = false
+    @MuseState private var loading = false
+    @MuseState private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let track = library.track(id: trackID) {
+                    Section {
+                        HStack(spacing: 16) {
+                            PlaylistArt(data: library.art(for: track), size: 80, seed: track.id)
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(track.title).font(.title3.bold()).textSelection(.enabled)
+                                Text(track.artist.isEmpty ? "未知歌手" : track.artist).foregroundStyle(.secondary)
+                            }
+                        }
+                        if let album = track.album { LabeledContent("专辑", value: album) }
+                        if let list = library.lists.first(where: { $0.tracks.contains { $0.id == trackID } }) {
+                            LabeledContent("歌单", value: list.name)
+                        }
+                        if let link = track.link {
+                            LabeledContent("来源", value: "B 站")
+                            if let position = track.positionLabel { LabeledContent("播放起点", value: position) }
+                            Text(link.absoluteString).font(.caption).textSelection(.enabled)
+                        } else {
+                            LabeledContent("来源", value: "本地音乐")
+                            if let name = track.managedFilename {
+                                LabeledContent("格式", value: (name as NSString).pathExtension.uppercased())
+                            }
+                            if library.current?.id == trackID, library.duration > 0 {
+                                LabeledContent("时长", value: Duration.seconds(library.duration).formatted(.time(pattern: .minuteSecond)))
+                            }
+                        }
+                    }
+                    if track.managedFilename != nil { lyricOptions(track) }
+                    else { Text("B 站视频由官方播放器控制，暂不支持同步歌词。").foregroundStyle(.secondary) }
+                } else { Text("歌曲已从资料库移除。") }
+            }
+            .formStyle(.grouped).navigationTitle("歌曲信息")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.disabled(loading) }
+            }
+        }
+        .interactiveDismissDisabled(loading)
+        .fileImporter(isPresented: $picking, allowedContentTypes: [UTType(filenameExtension: "lrc") ?? .data, .plainText]) { result in
+            loading = true
+            Task { @MainActor in
+                defer { loading = false }
+                do {
+                    let url = try result.get()
+                    let lyrics = try await Lyrics.read(url)
+                    try library.setLyrics(lyrics, for: trackID)
+                } catch CocoaError.userCancelled { }
+                catch { failure = error.localizedDescription }
+            }
+        }
+        .confirmationDialog("从这首歌移除歌词？", isPresented: $removing, titleVisibility: .visible) {
+            Button("移除歌词", role: .destructive) {
+                do { try library.setLyrics(nil, for: trackID) }
+                catch { failure = error.localizedDescription }
+            }
+        } message: { Text("原始歌词文件和音乐文件不会被删除。") }
+        .alert("歌词未更新", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+        #if os(macOS)
+        .frame(width: 480, height: 510)
+        #endif
+    }
+
+    private func lyricOptions(_ track: Track) -> some View {
+        Section {
+            if let lyrics = track.lyrics {
+                LabeledContent("同步歌词", value: "\(lyrics.lines.count) 个时间点")
+                if let first = lyrics.lines.first { Text(first.text).lineLimit(2).foregroundStyle(.secondary) }
+            }
+            HStack {
+                if loading { ProgressView().controlSize(.small) }
+                Button(track.lyrics == nil ? "导入 LRC 歌词" : "替换 LRC 歌词", systemImage: "doc.badge.plus") { picking = true }
+                Spacer()
+                if track.lyrics != nil { Button("移除歌词", role: .destructive) { removing = true } }
+            }.buttonStyle(.borderless).disabled(loading)
+        } header: { Text("歌词") } footer: {
+            Text("选择有权使用的 LRC 或带时间戳的文本文件。歌词只保存在本机，播放时可从沉浸页查看。")
+        }
+    }
+}
+
+struct LyricsView: View {
+    @ObservedObject var library: MusicLibrary
+    let trackID: UUID
+    let lyrics: Lyrics
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @MuseState private var follow = true
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.1, paused: !library.playing)) { _ in
+            let index = lyrics.activeIndex(at: library.elapsed)
+            let active = index.map { lyrics.lines[$0].id }
+            ScrollViewReader { reader in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("同步歌词").font(.headline)
+                        Spacer()
+                        Button {
+                            follow.toggle()
+                            if follow { center(active, reader: reader) }
+                        } label: {
+                            Label(follow ? "自动跟随" : "回到当前行", systemImage: follow ? "scope" : "arrow.uturn.backward")
+                                .font(.caption.bold()).padding(.horizontal, 10).frame(minHeight: 34)
+                                .background(.white.opacity(follow ? 0.14 : 0.26), in: Capsule())
+                        }.buttonStyle(.plain).accessibilityHint(follow ? "关闭后可自由滚动" : "开启自动滚动")
+                    }
+                    GeometryReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(lyrics.lines) { line in
+                                    let selected = line.id == active
+                                    Button {
+                                        library.seekToLyric(line, trackID: trackID)
+                                        follow = true
+                                        center(line.id, reader: reader)
+                                    } label: {
+                                        Text(line.text).font(proxy.size.width > 340 ? .title.bold() : .title3.bold())
+                                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                            .foregroundStyle(.white.opacity(selected ? 1 : 0.56))
+                                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                            .padding(.horizontal, 12).padding(.vertical, 4)
+                                            .background(.white.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 12))
+                                            .contentShape(Rectangle())
+                                    }.buttonStyle(.plain).id(line.id)
+                                        .disabled(line.seconds >= library.duration)
+                                        .accessibilityAddTraits(selected ? .isSelected : [])
+                                        .accessibilityHint("跳转到这一行")
+                                }
+                            }.padding(.vertical, max(0, proxy.size.height / 2 - 26))
+                        }.scrollIndicators(.hidden)
+                            .onChange(of: active, initial: true) { _, id in
+                                if follow { center(id, reader: reader) }
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    private func center(_ id: Int?, reader: ScrollViewProxy) {
+        guard let target = id ?? lyrics.lines.first?.id else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.26)) { reader.scrollTo(target, anchor: .center) }
+    }
+}
