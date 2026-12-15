@@ -207,10 +207,7 @@ struct LibraryView: View {
         }
     }
 
-    @ViewBuilder private func content(width: CGFloat, section: SectionID, query: String) -> some View {
-        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let results = library.search(query)
-        let rows = searching ? results.tracks : items(section)
+    @ViewBuilder private func content(width: CGFloat, section: SectionID, rows: [Track], matches: [Playlist], searching: Bool) -> some View {
         if section == .library {
             libraryShortcut(.all, icon: "music.note", count: library.songs.count)
             libraryShortcut(.recent, icon: "clock", count: library.recentTrackIDs.count)
@@ -218,17 +215,14 @@ struct LibraryView: View {
             heading("我的歌单", .playlists)
             if library.lists.isEmpty { Text("点右上角的加号导入音乐。").foregroundStyle(.secondary) }
             else { grid(library.lists, width: width) }
-        } else if section == .search && !searching {
-            ContentUnavailableView("搜索资料库", systemImage: "magnifyingglass", description: Text("输入歌曲、歌手、专辑或歌单名称。"))
         } else if !searching && section == .home {
             home(width: width, songs: rows)
         } else if !searching && section == .playlists {
-            if library.lists.isEmpty { ContentUnavailableView("还没有歌单", systemImage: "square.stack") }
-            else { grid(library.lists, width: width) }
+            grid(library.lists, width: width)
         } else {
-            if searching && !results.playlists.isEmpty {
+            if searching && !matches.isEmpty {
                 Text("歌单").font(.title2.bold())
-                grid(results.playlists, width: width)
+                grid(matches, width: width)
             }
             if !searching, let selected = playlist(section) { playlistHeader(selected, compact: width < 510) }
             else if !rows.isEmpty {
@@ -240,12 +234,9 @@ struct LibraryView: View {
                     } else { Text("\(rows.count) 首").foregroundStyle(.secondary) }
                 }
             }
-            if rows.isEmpty && results.playlists.isEmpty {
-                ContentUnavailableView {
-                    Label(searching ? "没有匹配项" : "这里还没有歌曲", systemImage: "music.note")
-                } description: {
-                    Text(searching ? "试试其他歌名、歌手或歌单。" : section == .recent ? "开始播放后，最近听过的歌会出现在这里。" : "从右上角导入音乐，或返回首页浏览歌曲。")
-                }.padding(.top, 24)
+            if rows.isEmpty, !searching, case .list = section {
+                Text("这个歌单还没有歌曲").foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 24)
             }
             ForEach(rows) { trackRow($0, rows: rows) }
         }
@@ -264,16 +255,54 @@ struct LibraryView: View {
         Divider().padding(.leading, 36)
     }
 
+    private func emptyMessage(_ page: SectionID, searching: Bool, rows: [Track], matches: [Playlist])
+        -> (icon: String, title: String, hint: String)? {
+        if searching {
+            return rows.isEmpty && matches.isEmpty ? ("magnifyingglass", "没有匹配项", "试试其他歌名、歌手或歌单。") : nil
+        }
+        switch page {
+        case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "选择 Mac 或 iPhone 上的音频文件，导入后即可离线播放。")
+        case .liked where rows.isEmpty: return ("heart", "还没有喜欢的歌曲", "点歌曲旁的爱心，就能在这里找到它。")
+        case .recent where rows.isEmpty: return ("clock", "暂无播放记录", library.historyEnabled ? "最近听过的歌曲会出现在这里。" : "最近播放记录已在设置中关闭。")
+        case .all where rows.isEmpty: return ("music.note", "还没有歌曲", "用右上角的加号导入视频链接或本地音乐。")
+        case .playlists where library.lists.isEmpty: return ("square.stack", "还没有歌单", "导入音乐后，新歌单会出现在这里。")
+        case .search: return ("magnifyingglass", "搜索资料库", "输入歌曲、歌手、专辑或歌单名称。")
+        default: return nil
+        }
+    }
+
     private func page(_ destination: SectionID) -> some View {
-        let query = !phoneLayout || destination == .search ? search : ""
+        let query = !phoneLayout || destination == .search ? search.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let searching = !query.isEmpty
+        let results = library.search(query)
+        let rows = searching ? results.tracks : items(destination)
         return GeometryReader { proxy in
             let margin: CGFloat = proxy.size.width > 620 ? 32 : 16
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    content(width: max(1, proxy.size.width - 2 * margin), section: destination, query: query)
-                }.padding(.horizontal, margin).padding(.vertical, 16)
+                if let message = emptyMessage(destination, searching: searching, rows: rows, matches: results.playlists) {
+                    // Center in the visible detail column, not in a leading-aligned lazy row.
+                    VStack(spacing: 10) {
+                        Image(systemName: message.icon).font(.system(size: 32, weight: .medium))
+                            .foregroundStyle(Color.muse).frame(width: 74, height: 74)
+                            .background(Color.muse.opacity(0.11), in: Circle()).accessibilityHidden(true)
+                            .padding(.bottom, 6)
+                        Text(message.title).font(.title2.bold()).foregroundStyle(.primary)
+                        Text(message.hint).font(.body).foregroundStyle(.secondary)
+                        if destination == .local && !searching {
+                            Button("导入本地音乐", systemImage: "plus") { showingFiles = true }
+                                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                                .controlSize(.large).tint(.muse).disabled(importing).padding(.top, 10)
+                        }
+                    }.multilineTextAlignment(.center).frame(maxWidth: 380).padding(20)
+                        .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        content(width: max(1, proxy.size.width - 2 * margin), section: destination,
+                                rows: rows, matches: results.playlists, searching: searching)
+                    }.padding(.horizontal, margin).padding(.vertical, 16)
+                }
             }.scrollDismissesKeyboard(.interactively)
-                .id(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? destination : nil)
+                .id(searching ? nil : destination)
         }
         .navigationTitle(query.isEmpty ? title(destination) : "搜索资料库")
         .toolbar {
