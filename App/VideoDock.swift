@@ -10,9 +10,11 @@ struct VideoDock: View {
     @MuseState private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var showingQueue = false
-    @MuseState private var reload = 0
+    @AppStorage("videoAutoplay") private var autoplay = true
+    @AppStorage("videoContinuous") private var continuous = true
 
     var body: some View {
+        let session = library.videoSession
         let rows = library.videoRows
         let index = rows.firstIndex { $0.id == track.id } ?? 0
         let landscapePhone = phoneLayout && width >= 520
@@ -23,8 +25,12 @@ struct VideoDock: View {
         let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
-            EmbeddedVideo(track: track) { library.videoStarted(track) }
-                .id(track.link).id(track.id).id(reload).frame(width: playerWidth, height: playerWidth * 9 / 16)
+            EmbeddedVideo(track: track, started: {
+                library.videoStarted(track, session: session)
+            }, ended: {
+                library.videoEnded(session: session, continuous: autoplay && continuous)
+            })
+                .id(session).frame(width: playerWidth, height: playerWidth * 9 / 16)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -57,7 +63,7 @@ struct VideoDock: View {
                                 .lineLimit(1).font(.callout)
                         }.buttonStyle(.borderless).help("手动切换至下一首视频")
                     } else {
-                        Text("在视频内播放或暂停，手动切换曲目。")
+                        Text("已到队列末尾")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -85,10 +91,10 @@ struct VideoDock: View {
                             Text(item.positionLabel ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                }.navigationTitle("视频队列 · 手动切换")
+                }.navigationTitle(autoplay && continuous ? "视频队列 · 连续播放" : "视频队列 · 手动切换")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("重新加载当前视频") { showingQueue = false; reload += 1 }
+                            Button("重新加载当前视频") { showingQueue = false; select(index) }
                         }
                         ToolbarItem(placement: .confirmationAction) { Button("完成") { showingQueue = false } }
                     }
@@ -115,6 +121,7 @@ struct VideoDock: View {
 private struct EmbeddedVideo: View {
     let track: Track
     let started: () -> Void
+    let ended: () -> Void
     @MuseState private var url: URL?
     @MuseState private var failed = false
     @MuseState private var retry = 0
@@ -130,7 +137,7 @@ private struct EmbeddedVideo: View {
                     Button("重新加载") { url = nil; failed = false; retry += 1 }.buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, failed: $failed, started: started).id(retry)
+                OfficialPlayer(url: url, failed: $failed, started: started, ended: ended).id(retry)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.task(id: retry) {
             do {
@@ -148,16 +155,53 @@ private typealias PlatformWebView = NSViewRepresentable
 private typealias PlatformWebView = UIViewRepresentable
 #endif
 
-/// WebKit reports whether media actually started; the official player owns its controls.
+/// Observe native media events in an isolated world. The visible official player
+/// still owns playback; no stream URL, cookies or page content cross the bridge.
 private struct OfficialPlayer: PlatformWebView {
     let url: URL
     @Binding var failed: Bool
     let started: () -> Void
+    let ended: () -> Void
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+    private static let eventScript = """
+    (() => {
+        let active = null;
+        const report = name => window.webkit.messageHandlers.museMedia.postMessage(name);
+        document.addEventListener('playing', event => {
+            const video = event.target;
+            if (!event.isTrusted || !(video instanceof HTMLVideoElement) || video === active) return;
+            active = video;
+            report('playing');
+        }, true);
+        document.addEventListener('ended', event => {
+            const video = event.target;
+            if (!event.isTrusted || video !== active || !video.ended || video.error || video.loop) return;
+            active = null;
+            report('ended');
+        }, true);
+    })();
+    """
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let failed: Binding<Bool>
-        var observation: Task<Void, Never>?
-        init(_ failed: Binding<Bool>) { self.failed = failed }
+        let started: () -> Void
+        let ended: () -> Void
+        var disposed = false
+
+        init(_ player: OfficialPlayer) {
+            failed = player.$failed
+            started = player.started
+            ended = player.ended
+        }
+
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            let frame = message.frameInfo
+            guard !disposed, !failed.wrappedValue, frame.isMainFrame,
+                  frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com",
+                  let event = message.body as? String else { return }
+            if event == "playing" { started() }
+            if event == "ended" { ended() }
+        }
 
         func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -184,31 +228,30 @@ private struct OfficialPlayer: PlatformWebView {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failed.wrappedValue = true }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator($failed) }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     private func makePlayer(_ context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        let controller = config.userContentController
+        controller.add(context.coordinator, contentWorld: .defaultClient, name: "museMedia")
+        controller.addUserScript(WKUserScript(source: Self.eventScript, injectionTime: .atDocumentStart,
+                                             forMainFrameOnly: true, in: .defaultClient))
+        if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: {
+            $0.name == "autoplay" && $0.value == "1"
+        }) == true { config.mediaTypesRequiringUserActionForPlayback = [] }
         #if os(iOS)
         config.allowsInlineMediaPlayback = true
         #endif
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: url, timeoutInterval: 15))
-        context.coordinator.observation = Task { @MainActor [weak view] in
-            while !Task.isCancelled, let view {
-                if await view.requestMediaPlaybackState() == .playing {
-                    if !Task.isCancelled { started() }
-                    return
-                }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
         return view
     }
 
     private static func stop(_ view: WKWebView, _ coordinator: Coordinator) {
-        coordinator.observation?.cancel()
+        coordinator.disposed = true
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "museMedia", contentWorld: .defaultClient)
         view.navigationDelegate = nil
         view.stopLoading()
         // A page may resume after pauseAllMediaPlayback. Suspend it until the

@@ -7,6 +7,7 @@ struct MuseSettings: View {
     @AppStorage("readVideoChapters") private var chapters = true
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoDanmaku") private var danmaku = false
+    @AppStorage("videoContinuous") private var continuous = true
     @AppStorage("animateArtwork") private var animateArtwork = true
     @MuseState private var clearHistory = false
     @MuseState private var failure: String?
@@ -35,9 +36,10 @@ struct MuseSettings: View {
                     Toggle("预览时联网读取视频信息", isOn: $online)
                     Toggle("按简介时间戳分曲", isOn: $chapters).disabled(!online)
                     Toggle("加载视频后尝试自动播放", isOn: $autoplay)
+                    Toggle("视频结束后连续播放下一首", isOn: $continuous).disabled(!autoplay)
                     Toggle("显示弹幕", isOn: $danmaku)
                 } header: { Text("B 站") } footer: {
-                    Text("播放选项在下次加载时生效。即使关闭联网预览，点播视频仍会访问 B 站。是否允许自动播放由系统和原站决定。")
+                    Text("连播需要开启自动播放。视频或分 P 自然结束时尝试切换，暂停和缓冲不会切歌。是否能自动开播取决于原站和系统。关闭联网预览不影响点播时联网。")
                 }
                 Section {
                     Toggle("记录最近播放", isOn: Binding(get: { library.historyEnabled }, set: library.setHistoryEnabled))
@@ -91,7 +93,7 @@ struct MuseSettings: View {
         Form {
             Section("导入") { Text("右上角 ＋ 可导入 B 站链接或复制授权音频。核对目录和分 P 后再保存；无目录的视频可整段收藏。") }
             Section("本地音乐") { Text("点播放条的封面展开。通过歌曲信息导入 LRC，再点歌词气泡。暂停时点歌词可定位而不会出声。") }
-            Section("B 站视频") { Text("播放、暂停和进度由视频画面内的控件负责。使用面板上下首手动切换，时间戳不会自动截断。卡住时从视频队列重新加载。Muse 不下载视频或提取音频。") }
+            Section("B 站视频") { Text("播放、暂停和进度由视频画面内的控件负责。视频或分 P 自然结束后可自动切换。时间戳不会自动截断；未能自动切换时请点下一首。卡住时从视频队列重新加载。Muse 不下载视频或提取音频。") }
             Section("备份") { Text("＋ → 备份与迁移。导出的清单不含音频，请另存原件。在另一台设备导入后，可为待关联曲目选择对应文件。") }
         }.formStyle(.grouped).navigationTitle("使用指南")
     }

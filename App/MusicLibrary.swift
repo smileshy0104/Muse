@@ -12,6 +12,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var recentTrackIDs: [UUID] = []
     @Published private(set) var video: Track?
     @Published private(set) var videoRows: [Track] = []
+    private(set) var videoSession = UUID()
+    private var startedSession: UUID?
     private var tracksByID: [UUID: Track] = [:]
     private var covers: [UUID: Data] = [:]
     @Published private(set) var playing = false
@@ -205,15 +207,30 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard track.link != nil, items.contains(where: { $0.id == track.id }) else { return }
         pause()
         videoRows = items.filter { $0.link != nil }
+        videoSession = UUID()
         video = track
     }
 
-    func videoStarted(_ track: Track) {
-        guard video?.id == track.id, video?.source == track.source else { return }
+    func videoStarted(_ track: Track, session: UUID? = nil) {
+        guard session == nil || session == videoSession,
+              video?.id == track.id, video?.source == track.source else { return }
+        startedSession = videoSession
         remember(track.id)
     }
 
+    // A natural end is the only automatic transition. Never infer it from a
+    // pause, a buffering timeout, a failed load or a stale WebView callback.
+    func videoEnded(session: UUID, continuous: Bool) {
+        guard session == videoSession, startedSession == session, let current = video else { return }
+        startedSession = nil
+        guard continuous, !playing, let index = videoRows.firstIndex(where: { $0.id == current.id }),
+              videoRows.indices.contains(index + 1) else { return }
+        videoSession = UUID()
+        video = videoRows[index + 1]
+    }
+
     func closeVideo() {
+        videoSession = UUID()
         video = nil
         videoRows = []
     }
@@ -230,6 +247,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })
         if let id = video?.id {
             if let updated = tracksByID[id] {
+                if video?.source != updated.source { videoSession = UUID() }
                 video = updated
                 videoRows = videoRows.compactMap { tracksByID[$0.id] }
             } else { closeVideo() }
