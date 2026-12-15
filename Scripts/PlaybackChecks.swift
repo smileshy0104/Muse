@@ -92,6 +92,7 @@ import AVFoundation
         library.closeVideo()
         library.videoEnded(session: closed, continuous: true)
         try check(library.video == nil && library.videoRows.isEmpty, "关闭面板后迟到的结束通知不重开播放器")
+        try checkVideoModes(in: folder.appending(path: "video-modes"))
         var queue = PlaybackQueue()
         queue.start(list.tracks + [a], at: a.id, shuffle: false)
         try check(queue.tracks == [a,b,c] && queue.neighbor(forward: false) == nil, "队列排除视频、去重并保持原顺序")
@@ -158,6 +159,60 @@ import AVFoundation
         library.clearOthers()
         try check(library.queue.tracks == [c] && library.songs.count == 3, "清理队列不删除资料库歌曲")
         try check(library.remove(playlistID: list.id) && !library.playing && library.current == nil, "删除歌单后停止播放并清空队列")
+    }
+
+    @MainActor static func checkVideoModes(in folder: URL) throws {
+        let suite = "Muse.VideoMode.\(UUID().uuidString)"
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let music = MusicLibrary(folder: folder, preferences: prefs)
+        let directory = (1...98).map { "P\($0) 曲目\($0)" }.joined(separator: "\n")
+        let rows = try VideoImport.parse("BV1uT4y1P7CX", timestamps: directory)
+        let list = Playlist(name: "分 P 合集", tracks: rows)
+        guard music.add(list) else { throw Failure(description: "临时视频歌单") }
+        music.openVideo(rows[1], in: rows)
+        let session = music.videoSession
+        music.videoStarted(rows[1], session: session)
+        try check(music.videoMode == .ordered && music.nextVideo == rows[2], "默认顺序播放：P2 预览 P3")
+        music.setVideoMode(.shuffle)
+        let shuffled = music.videoRows
+        try check(music.videoSession == session && shuffled.first == rows[1] && shuffled.count == 98 && Set(shuffled.map(\.id)).count == 98, "随机模式保留当前页面，98 个分 P 每轮各一次")
+        let restored = MusicLibrary(folder: folder, preferences: prefs)
+        try check(restored.videoMode == .shuffle && restored.video == nil, "重启记住视频模式，不自动打开网页")
+        music.videoEnded(session: session, continuous: true)
+        try check(music.video == shuffled[1] && music.nextVideo == shuffled[2], "随机连播与预览一致")
+        music.selectVideo(shuffled[3].id)
+        try check(music.videoRows == shuffled && music.nextVideo == shuffled[4], "手动切换不重新打乱队列")
+        music.selectVideo(rows[1].id)
+        let second = music.videoSession
+        music.videoStarted(rows[1], session: second)
+        music.setVideoMode(.ordered)
+        try check(music.videoRows == rows && music.videoSession == second, "切回顺序不重载并恢复原始分 P 次序")
+        music.videoEnded(session: second, continuous: true)
+        try check(music.video == rows[2], "切回顺序后 P2 自动接 P3")
+        let third = music.videoSession
+        music.videoStarted(rows[2], session: third)
+        music.setVideoMode(.repeatOne)
+        try check(music.nextVideo == rows[2] && music.videoSession == third, "单曲循环不会立即重新开始")
+        music.videoEnded(session: third, continuous: true)
+        let replay = music.videoSession
+        try check(music.video == rows[2] && replay != third, "自然结束后重播同一分 P")
+        music.videoStarted(rows[2], session: replay)
+        music.videoEnded(session: third, continuous: true)
+        try check(music.videoSession == replay, "忽略上轮结束通知")
+        music.videoEnded(session: replay, continuous: false)
+        try check(music.videoSession == replay, "关闭自动连播时不循环")
+        music.selectVideo(rows[3].id)
+        try check(music.video == rows[3] && music.videoMode == .repeatOne, "单曲循环不阻止手动切歌")
+        music.setVideoMode(.shuffle)
+        guard music.remove(playlistID: list.id, trackID: rows[0].id) else { throw Failure(description: "删除视频") }
+        music.setVideoMode(.ordered)
+        try check(music.videoRows == Array(rows.dropFirst()) && music.video == rows[3], "切换模式不会恢复已删除曲目")
+        let chapters = try VideoImport.parse("BV1GJ411x7h7", timestamps: "00:00 一\n00:12 二\n00:22 三")
+        music.openVideo(chapters[0], in: chapters)
+        music.videoStarted(chapters[0], session: music.videoSession)
+        music.videoEnded(session: music.videoSession, continuous: true)
+        try check(music.video == chapters[1] && music.video?.link?.query == "p=1&t=12", "同一分 P 的时间戳切换到下一首起点")
     }
 
     @MainActor static func main() async {

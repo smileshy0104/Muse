@@ -12,6 +12,28 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var recentTrackIDs: [UUID] = []
     @Published private(set) var video: Track?
     @Published private(set) var videoRows: [Track] = []
+    @Published private(set) var videoMode: VideoMode = .ordered
+    private var videoOriginal: [Track] = []
+
+    enum VideoMode: String, CaseIterable {
+        case ordered, shuffle, repeatOne
+
+        var title: String {
+            switch self {
+            case .ordered: return "顺序播放"
+            case .shuffle: return "随机播放"
+            case .repeatOne: return "单曲循环"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .ordered: return "arrow.right"
+            case .shuffle: return "shuffle"
+            case .repeatOne: return "repeat.1"
+            }
+        }
+    }
     private(set) var videoSession = UUID()
     private var startedSession: UUID?
     private var tracksByID: [UUID: Track] = [:]
@@ -108,6 +130,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         self.folder = folder
         self.preferences = preferences
         super.init()
+        videoMode = preferences?.string(forKey: "videoMode").flatMap(VideoMode.init(rawValue:)) ?? .ordered
         historyEnabled = preferences?.object(forKey: "savePlaybackHistory") as? Bool ?? true
         restoreEnabled = preferences?.object(forKey: "restorePlayback") as? Bool ?? true
         #if os(macOS)
@@ -203,12 +226,44 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func clearRecent() { saveRecent([]) }
 
-    func openVideo(_ track: Track, in items: [Track]) {
-        guard track.link != nil, items.contains(where: { $0.id == track.id }) else { return }
+    func openVideo(_ track: Track, in items: [Track], mode: VideoMode? = nil) {
+        var seen = Set<UUID>()
+        let rows = items.filter { $0.link != nil && seen.insert($0.id).inserted }
+        guard let selected = rows.first(where: { $0.id == track.id }) else { return }
         pause()
-        videoRows = items.filter { $0.link != nil }
+        if let mode { setVideoMode(mode) }
+        videoOriginal = rows
+        arrangeVideos(around: selected)
+        selectVideo(selected.id)
+    }
+
+    private func arrangeVideos(around selected: Track) {
+        videoRows = videoMode == .shuffle
+            ? [selected] + videoOriginal.filter { $0.id != selected.id }.shuffled()
+            : videoOriginal
+    }
+
+    func setVideoMode(_ mode: VideoMode) {
+        guard mode != videoMode else { return }
+        videoMode = mode
+        preferences?.set(mode.rawValue, forKey: "videoMode")
+        // Changing order must not replace the playing WebView or its session.
+        if let video { arrangeVideos(around: video) }
+    }
+
+    func selectVideo(_ id: UUID) {
+        guard let selected = videoRows.first(where: { $0.id == id }) else { return }
         videoSession = UUID()
-        video = track
+        startedSession = nil
+        video = selected
+    }
+
+    var nextVideo: Track? {
+        guard let video else { return nil }
+        if videoMode == .repeatOne { return video }
+        guard let index = videoRows.firstIndex(where: { $0.id == video.id }),
+              videoRows.indices.contains(index + 1) else { return nil }
+        return videoRows[index + 1]
     }
 
     func videoStarted(_ track: Track, session: UUID? = nil) {
@@ -218,21 +273,21 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         remember(track.id)
     }
 
-    // A natural end is the only automatic transition. Never infer it from a
-    // pause, a buffering timeout, a failed load or a stale WebView callback.
+    // Only a natural media end or a known chapter boundary can advance playback.
+    // Ignore stale events, including those from the same track before a replay.
     func videoEnded(session: UUID, continuous: Bool) {
-        guard session == videoSession, startedSession == session, let current = video else { return }
+        guard session == videoSession, startedSession == session else { return }
         startedSession = nil
-        guard continuous, !playing, let index = videoRows.firstIndex(where: { $0.id == current.id }),
-              videoRows.indices.contains(index + 1) else { return }
-        videoSession = UUID()
-        video = videoRows[index + 1]
+        guard continuous, !playing, let nextVideo else { return }
+        selectVideo(nextVideo.id)
     }
 
     func closeVideo() {
         videoSession = UUID()
+        startedSession = nil
         video = nil
         videoRows = []
+        videoOriginal = []
     }
 
     private func commit(_ next: [Playlist]) throws {
@@ -250,6 +305,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 if video?.source != updated.source { videoSession = UUID() }
                 video = updated
                 videoRows = videoRows.compactMap { tracksByID[$0.id] }
+                videoOriginal = videoOriginal.compactMap { tracksByID[$0.id] }
             } else { closeVideo() }
         }
         let previous = queue.currentID

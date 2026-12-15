@@ -117,7 +117,7 @@ struct LibraryView: View {
             info = rows.first
             return
         }
-        if first.link != nil { library.openVideo(first, in: shuffle ? [first] + rows.filter { $0.id != first.id }.shuffled() : rows) }
+        if first.link != nil { library.openVideo(first, in: rows, mode: shuffle ? .shuffle : nil) }
         else { library.play(first, in: rows, shuffle: shuffle) }
     }
 

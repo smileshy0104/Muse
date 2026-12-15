@@ -18,7 +18,7 @@ struct VideoDock: View {
         let rows = library.videoRows
         let index = rows.firstIndex { $0.id == track.id } ?? 0
         let landscapePhone = phoneLayout && width >= 520
-        let stacked = !landscapePhone && (width < 540 || expanded)
+        let stacked = !landscapePhone && (width < 620 || expanded)
         let limit: CGFloat = phoneLayout ? (landscapePhone ? 180 : 288) : (stacked ? 448 : 256)
         let playerWidth = max(1, min(width - 44, limit))
         let artist = track.artist == "B 站" || track.artist.isEmpty ? nil : track.artist
@@ -46,10 +46,11 @@ struct VideoDock: View {
                     key("backward.fill", "上一首") { select(index - 1) }.disabled(index == 0)
                     key("forward.fill", "下一首") { select(index + 1) }.disabled(index + 1 >= rows.count)
                     key("list.bullet", "视频队列") { showingQueue = true }
+                    modeMenu(compact: width < 750)
                     Spacer(minLength: 0)
                     key(track.liked ? "heart.fill" : "heart", track.liked ? "取消喜欢" : "喜欢") { library.favorite(track) }
                         .foregroundStyle(track.liked ? Color.muse : .primary)
-                    if width >= 540 && !phoneLayout {
+                    if width >= 620 && !phoneLayout {
                         key(expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", expanded ? "缩小" : "放大") { expanded.toggle() }
                     }
                     key("arrow.up.right.square", "打开原视频") {
@@ -57,11 +58,16 @@ struct VideoDock: View {
                     }
                 }
                 if !stacked && !phoneLayout {
-                    if rows.indices.contains(index + 1) {
-                        Button { select(index + 1) } label: {
-                            Label("下一首 · \(rows[index + 1].title)", systemImage: "forward.end.fill")
+                    if !autoplay || !continuous {
+                        Button("开启自动连播", systemImage: "play.circle") { autoplay = true; continuous = true }
+                            .buttonStyle(.borderless)
+                    } else if let next = library.nextVideo {
+                        let repeating = next.id == track.id
+                        Button { library.selectVideo(next.id) } label: {
+                            Label((repeating ? "再次播放 · " : "下一首 · ") + next.title,
+                                  systemImage: repeating ? "repeat.1" : "forward.end.fill")
                                 .lineLimit(1).font(.callout)
-                        }.buttonStyle(.borderless).help("手动切换至下一首视频")
+                        }.buttonStyle(.borderless).help(repeating ? "从头播放当前曲目" : "切换至下一首视频")
                     } else {
                         Text("已到队列末尾")
                             .font(.caption).foregroundStyle(.secondary)
@@ -81,7 +87,7 @@ struct VideoDock: View {
             NavigationStack {
                 List(rows) { item in
                     Button {
-                        library.openVideo(item, in: rows)
+                        library.selectVideo(item.id)
                         showingQueue = false
                     } label: {
                         HStack {
@@ -91,7 +97,7 @@ struct VideoDock: View {
                             Text(item.positionLabel ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                }.navigationTitle(autoplay && continuous ? "视频队列 · 连续播放" : "视频队列 · 手动切换")
+                }.navigationTitle("视频队列 · " + (autoplay && continuous ? library.videoMode.title : "手动切换"))
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("重新加载当前视频") { showingQueue = false; select(index) }
@@ -107,7 +113,40 @@ struct VideoDock: View {
 
     private func select(_ index: Int) {
         guard library.videoRows.indices.contains(index) else { return }
-        library.openVideo(library.videoRows[index], in: library.videoRows)
+        library.selectVideo(library.videoRows[index].id)
+    }
+
+    private func modeMenu(compact: Bool) -> some View {
+        let mode = library.videoMode
+        return Menu {
+            Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
+                ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { option in
+                    Label(option.title, systemImage: option.symbol).tag(option)
+                }
+            }.pickerStyle(.inline)
+            Divider()
+            Toggle("自动连播", isOn: Binding(get: { autoplay && continuous }, set: { enabled in
+                if enabled { autoplay = true }
+                continuous = enabled
+            }))
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: mode.symbol).font(.system(size: 16, weight: .medium))
+                if !compact {
+                    Text(mode.title).font(.callout.weight(.medium))
+                    Image(systemName: "chevron.down").font(.caption2)
+                }
+            }
+            .foregroundStyle(autoplay && continuous ? Color.muse : .secondary)
+            .padding(.horizontal, compact ? 0 : 10).frame(minWidth: 40, minHeight: phoneLayout ? 44 : 34)
+            .background(Color.muse.opacity(autoplay && continuous ? 0.09 : 0), in: Capsule())
+            .contentShape(Rectangle())
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        #endif
+        .fixedSize().accessibilityLabel("播放模式").accessibilityValue(mode.title)
+        .help("播放模式：\(mode.title) · \(autoplay && continuous ? "自动连播" : "手动切换")")
     }
 
     private func key(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
@@ -128,6 +167,11 @@ private struct EmbeddedVideo: View {
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoDanmaku") private var danmaku = false
 
+    private var chapterEnd: Int? {
+        guard case let .video(_, start, end?) = track.source, end > start else { return nil }
+        return end
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -137,7 +181,7 @@ private struct EmbeddedVideo: View {
                     Button("重新加载") { url = nil; failed = false; retry += 1 }.buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, failed: $failed, started: started, ended: ended).id(retry)
+                OfficialPlayer(url: url, chapterEnd: chapterEnd, failed: $failed, started: started, ended: ended).id(retry)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.task(id: retry) {
             do {
@@ -159,19 +203,30 @@ private typealias PlatformWebView = UIViewRepresentable
 /// still owns playback; no stream URL, cookies or page content cross the bridge.
 private struct OfficialPlayer: PlatformWebView {
     let url: URL
+    let chapterEnd: Int?
     @Binding var failed: Bool
     let started: () -> Void
     let ended: () -> Void
 
-    private static let eventScript = """
+    private var eventScript: String {
+        """
     (() => {
         let active = null;
+        const chapterEnd = \(chapterEnd.map(String.init) ?? "null");
+        let boundarySent = false;
         const report = name => window.webkit.messageHandlers.museMedia.postMessage(name);
         document.addEventListener('playing', event => {
             const video = event.target;
             if (!event.isTrusted || !(video instanceof HTMLVideoElement) || video === active) return;
             active = video;
             report('playing');
+        }, true);
+        if (chapterEnd !== null) document.addEventListener('timeupdate', event => {
+            const video = event.target;
+            if (!event.isTrusted || video !== active || video.paused || video.seeking ||
+                video.error || video.readyState < 2) return;
+            if (video.currentTime < chapterEnd) { boundarySent = false; return; }
+            if (!boundarySent) { boundarySent = true; report('ended'); }
         }, true);
         document.addEventListener('ended', event => {
             const video = event.target;
@@ -181,6 +236,7 @@ private struct OfficialPlayer: PlatformWebView {
         }, true);
     })();
     """
+    }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let failed: Binding<Bool>
@@ -235,7 +291,7 @@ private struct OfficialPlayer: PlatformWebView {
         config.websiteDataStore = .nonPersistent()
         let controller = config.userContentController
         controller.add(context.coordinator, contentWorld: .defaultClient, name: "museMedia")
-        controller.addUserScript(WKUserScript(source: Self.eventScript, injectionTime: .atDocumentStart,
+        controller.addUserScript(WKUserScript(source: eventScript, injectionTime: .atDocumentStart,
                                              forMainFrameOnly: true, in: .defaultClient))
         if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: {
             $0.name == "autoplay" && $0.value == "1"
