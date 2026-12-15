@@ -2,7 +2,13 @@
 
 个人音乐资料库，面向 Mac 和 iPhone。当前为 1.0.0-rc.3 候选版 SwiftUI 工程，使用 Apple 系统框架，无需自建后端或第三方包。
 
-## 试用 1.0.0-rc.3（构建 13）
+## 下载 1.0.0-rc.3（构建 13）
+
+[下载 Mac 安装包（DMG）](https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.3/Muse-1.0.0-rc.3-macOS-arm64.dmg) · [预发布说明和 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.3)
+
+适用于 Apple 芯片 Mac，macOS 14 或更高版本。退出旧版，打开 DMG，将 `Muse.app` 拖入「应用程序」后启动。升级前建议导出资料库并另存原音频。此为临时签名、未公证的测试版；如系统阻止启动，可从同一标签的源码在本机构建，不要关闭系统安全保护。
+
+### 从源码构建
 
 在项目根目录执行以下命令可用 Mac 命令行工具构建并启动本机开发版。若旧版还在运行，先保存编辑内容并按 `⌘Q` 退出。直接打开同名应用会唤回旧进程。
 
@@ -18,7 +24,7 @@ open .build/Muse.app
 - Mac 按 `⌘,`，或从「＋ → 设置与关于」进入。联网预览、简介分曲、自动播放、弹幕、沉浸背景、历史与续播可分别控制。视频选项在下一次加载时生效；停用历史不会删除已有记录，关闭续播会删除续播文件。
 - [使用说明](Docs/QuickStart.txt) · [隐私说明](Docs/Privacy.txt)。隐私清单声明本应用偏好设置对 UserDefaults 的使用；公开发布前仍需复核第三方播放器和系统隐私报告。
 - 运行 `bash Scripts/package-mac.sh` 重新构建本机架构的临时签名应用，生成 `.build/releases/` 下的 DMG 与 SHA-256 文件。脚本会只读挂载并核对应用签名与说明文件。此包不是 Developer ID 签名或公证版本，不可当作面向其他用户的正式发行版。不要同时运行开发版和安装副本。
-- 正式发布前需完成：完整 Xcode 构建及 XCTest；iPhone 模拟器和真机后台、锁屏、耳机和来电测试；Mac 系统媒体键与用户实际歌单验收；隐私及平台授权复核；分发签名、公证、干净设备安装测试。仓库仍为私有，不自动创建公开 Release。
+- 正式发布前需完成：完整 Xcode 构建及 XCTest；iPhone 模拟器和真机后台、锁屏、耳机和来电测试；Mac 系统媒体键与用户实际歌单验收；隐私及平台授权复核；分发签名、公证、干净设备安装测试。GitHub 上的候选版仅用于测试，不代表已完成正式分发验收。
 
 ## 本机自动备份与续播
 
@@ -94,7 +100,7 @@ open .build/Muse.app
 - 在 iPhone 真机上运行时，在 Signing & Capabilities 中选择自己的 Team，根据需要调整 `Muse.xcconfig` 中的 `PRODUCT_BUNDLE_IDENTIFIER`。仓库不包含签名凭据。
 - `bash Scripts/check.sh` 可直接验证当前工程。若已有另一个工程副本，可给脚本传入该副本的根目录。该目录中的应用源码和测试用于验证，独立检查程序来自脚本所在目录。结果在被检查工程 `.build/muse-checks/summary.txt` 中，按项记录通过、失败和未执行。无需重复初始化。
 - 脚本依次检查 `DEVELOPER_DIR`、系统选中的工具链、`/Applications` 和 `~/Applications` 中的 Xcode。自定义路径可用 `DEVELOPER_DIR="/实际路径/Xcode.app/Contents/Developer" bash Scripts/check.sh` 指定。脚本不修改系统级 `xcode-select` 设置。
-- 脚本执行 26 项离线导入与资料库检查、23 项备份迁移检查、49 项播放检查、16 项歌词检查、4 项封面取色、8 项手机导航与手势检查，以及 39 项偏好、续播、自动备份、批量导入和大资料库检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png` 和 `.build/muse-checks/phone-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过需要音频输出的播放和续播检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
+- 脚本执行 26 项离线导入与资料库检查、23 项备份迁移检查、55 项播放检查、16 项歌词检查、4 项封面取色、8 项手机导航与手势检查，以及 39 项偏好、续播、自动备份、批量导入和大资料库检查。在有图形界面及音频输出的 Mac 上，可用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外执行沉浸页渲染与队列检查，截图存放在 `.build/muse-checks/stage-*.png` 和 `.build/muse-checks/phone-*.png`，窄屏为 Mac 布局验证而非 iOS 模拟器。播放测试在临时目录生成静音 WAV，以真实 AVAudioPlayer 验证自动切歌等行为。没有音频输出设备时可用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh` 跳过需要音频输出的播放和续播检查。若只有 Command Line Tools，另用 `swiftc` 执行 7 项核心检查，再尝试 Mac 源码类型检查。它们不覆盖完整的 XCTest 或应用构建。退出码 0 表示完整验证通过，1 表示有失败，2 表示已执行的检查通过但有项目缺工具而未执行。
 - 安装完整 Xcode 后，首次启动并按提示完成组件安装。安装 iOS 平台支持后重新验证。使用 Swift Package 运行 `swift test` 执行核心 XCTest，Xcode App 方案用于运行和构建。
 
 ## 验收步骤

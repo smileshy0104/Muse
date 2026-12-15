@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local RC only. Not a Developer ID distribution or notarization workflow.
+# Ad-hoc signed RC for testing. Does not perform Developer ID signing or notarization.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash Scripts/build-mac.sh
@@ -10,7 +10,7 @@ channel=$(plutil -extract MuseChannel raw -o - "$info")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$channel" =~ ^rc\.[0-9]+$ ]] || { echo '只打包候选版本。' >&2; exit 1; }
 [[ $(plutil -extract CFBundleIdentifier raw -o - "$info") == local.muse.personal.dev ]]
 arch=$(uname -m)
-name="Muse-$version-$channel-macOS-$arch-local"
+name="Muse-$version-$channel-macOS-$arch"
 output="$PWD/.build/releases"
 mkdir -p "$output"
 stage=$(mktemp -d "$PWD/.build/dmg.XXXXXXXX")
@@ -46,4 +46,4 @@ attached=0
 (cd "$stage" && shasum -a 256 "$name.dmg" > "$name.dmg.sha256")
 mv "$stage/$name.dmg" "$stage/$name.dmg.sha256" "$output/"
 (cd "$output" && shasum -a 256 -c "$name.dmg.sha256")
-printf '仅供本机测试，临时签名、未经公证：\n%s/%s.dmg\n' "$output" "$name"
+printf '预发布测试版，临时签名、未经公证：\n%s/%s.dmg\n' "$output" "$name"

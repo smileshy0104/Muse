@@ -261,7 +261,7 @@ struct LibraryView: View {
             return rows.isEmpty && matches.isEmpty ? ("magnifyingglass", "没有匹配项", "试试其他歌名、歌手或歌单。") : nil
         }
         switch page {
-        case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "选择 Mac 或 iPhone 上的音频文件，导入后即可离线播放。")
+        case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "导入设备上的音频文件，即可离线播放。")
         case .liked where rows.isEmpty: return ("heart", "还没有喜欢的歌曲", "点歌曲旁的爱心，就能在这里找到它。")
         case .recent where rows.isEmpty: return ("clock", "暂无播放记录", library.historyEnabled ? "最近听过的歌曲会出现在这里。" : "最近播放记录已在设置中关闭。")
         case .all where rows.isEmpty: return ("music.note", "还没有歌曲", "用右上角的加号导入视频链接或本地音乐。")
@@ -294,7 +294,7 @@ struct LibraryView: View {
                                 .controlSize(.large).tint(.muse).disabled(importing).padding(.top, 10)
                         }
                     }.multilineTextAlignment(.center).frame(maxWidth: 380).padding(20)
-                        .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
+                        .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - proxy.safeAreaInsets.top - proxy.safeAreaInsets.bottom), alignment: .center)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         content(width: max(1, proxy.size.width - 2 * margin), section: destination,
