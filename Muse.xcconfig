@@ -7,9 +7,9 @@ IPHONEOS_DEPLOYMENT_TARGET = 17.0
 SWIFT_VERSION = 5.0
 PRODUCT_BUNDLE_IDENTIFIER = local.muse.personal
 PRODUCT_NAME = Muse
-CURRENT_PROJECT_VERSION = 13
+CURRENT_PROJECT_VERSION = 14
 MARKETING_VERSION = 1.0.0
-MUSE_CHANNEL = rc.3
+MUSE_CHANNEL = rc.4
 INFOPLIST_FILE = App/Info.plist
 INFOPLIST_FILE[sdk=iphone*] = App/Info-iOS.plist
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone[sdk=iphone*] = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight

@@ -34,7 +34,21 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }
         }
     }
+    struct VideoAudio: Equatable {
+        let muted: Bool
+        let volume: Double
+
+        var startsMuted: Bool { muted || volume == 0 }
+
+        init?(muted: Bool, volume: Double) {
+            guard (0...1).contains(volume) else { return nil }
+            self.muted = muted
+            self.volume = volume
+        }
+    }
+
     private(set) var videoSession = UUID()
+    private(set) var initialVideoAudio: VideoAudio?
     private var startedSession: UUID?
     private var tracksByID: [UUID: Track] = [:]
     private var covers: [UUID: Data] = [:]
@@ -251,9 +265,10 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let video { arrangeVideos(around: video) }
     }
 
-    func selectVideo(_ id: UUID) {
+    func selectVideo(_ id: UUID, continuingWith audio: VideoAudio? = nil) {
         guard let selected = videoRows.first(where: { $0.id == id }) else { return }
         videoSession = UUID()
+        initialVideoAudio = audio
         startedSession = nil
         video = selected
     }
@@ -275,15 +290,16 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // Only a natural media end or a known chapter boundary can advance playback.
     // Ignore stale events, including those from the same track before a replay.
-    func videoEnded(session: UUID, continuous: Bool) {
+    func videoEnded(session: UUID, continuous: Bool, audio: VideoAudio? = nil) {
         guard session == videoSession, startedSession == session else { return }
         startedSession = nil
         guard continuous, !playing, let nextVideo else { return }
-        selectVideo(nextVideo.id)
+        selectVideo(nextVideo.id, continuingWith: audio)
     }
 
     func closeVideo() {
         videoSession = UUID()
+        initialVideoAudio = nil
         startedSession = nil
         video = nil
         videoRows = []
@@ -302,7 +318,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })
         if let id = video?.id {
             if let updated = tracksByID[id] {
-                if video?.source != updated.source { videoSession = UUID() }
+                if video?.source != updated.source {
+                    videoSession = UUID()
+                    initialVideoAudio = nil
+                    startedSession = nil
+                }
                 video = updated
                 videoRows = videoRows.compactMap { tracksByID[$0.id] }
                 videoOriginal = videoOriginal.compactMap { tracksByID[$0.id] }

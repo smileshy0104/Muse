@@ -25,10 +25,10 @@ struct VideoDock: View {
         let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
-            EmbeddedVideo(track: track, started: {
+            EmbeddedVideo(track: track, audio: library.initialVideoAudio, started: {
                 library.videoStarted(track, session: session)
-            }, ended: {
-                library.videoEnded(session: session, continuous: autoplay && continuous)
+            }, ended: { audio in
+                library.videoEnded(session: session, continuous: autoplay && continuous, audio: audio)
             })
                 .id(session).frame(width: playerWidth, height: playerWidth * 9 / 16)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -159,8 +159,9 @@ struct VideoDock: View {
 
 private struct EmbeddedVideo: View {
     let track: Track
+    let audio: MusicLibrary.VideoAudio?
     let started: () -> Void
-    let ended: () -> Void
+    let ended: (MusicLibrary.VideoAudio) -> Void
     @MuseState private var url: URL?
     @MuseState private var failed = false
     @MuseState private var retry = 0
@@ -181,11 +182,12 @@ private struct EmbeddedVideo: View {
                     Button("重新加载") { url = nil; failed = false; retry += 1 }.buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, chapterEnd: chapterEnd, failed: $failed, started: started, ended: ended).id(retry)
+                OfficialPlayer(url: url, chapterEnd: chapterEnd, audio: audio, failed: $failed,
+                               started: started, ended: ended).id(retry)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.task(id: retry) {
             do {
-                let target = try await track.playerURL(autoplay: autoplay, danmaku: danmaku)
+                let target = try await track.playerURL(autoplay: autoplay, danmaku: danmaku, muted: audio?.startsMuted)
                 try Task.checkCancellation()
                 url = target
             } catch { if !Task.isCancelled { failed = true } }
@@ -204,17 +206,40 @@ private typealias PlatformWebView = UIViewRepresentable
 private struct OfficialPlayer: PlatformWebView {
     let url: URL
     let chapterEnd: Int?
+    let audio: MusicLibrary.VideoAudio?
     @Binding var failed: Bool
     let started: () -> Void
-    let ended: () -> Void
+    let ended: (MusicLibrary.VideoAudio) -> Void
 
     private var eventScript: String {
-        """
+        let initial = audio.map { "{ muted: \($0.muted), volume: \($0.volume) }" } ?? "null"
+        return """
     (() => {
+        if (location.origin !== 'https://player.bilibili.com') return;
         let active = null;
         const chapterEnd = \(chapterEnd.map(String.init) ?? "null");
         let boundarySent = false;
-        const report = name => window.webkit.messageHandlers.museMedia.postMessage(name);
+        const report = message => window.webkit.messageHandlers.museMedia.postMessage(message);
+        const finish = video => report({ event: 'ended', muted: video.muted, volume: video.volume });
+        // A hidden player may start muted even when the URL requests sound.
+        // Hand off the previous settings only during startup, never after user input.
+        let initial = \(initial);
+        if (initial) {
+            const cancel = event => { if (event.isTrusted) initial = null; };
+            document.addEventListener('pointerdown', cancel, true);
+            document.addEventListener('keydown', cancel, true);
+            const restore = event => {
+                const video = event.target;
+                if (!initial || !event.isTrusted || !(video instanceof HTMLVideoElement)) return;
+                // Some devices only allow system volume controls.
+                try { video.volume = initial.volume; } catch {}
+                video.muted = initial.muted || (initial.volume === 0 && video.volume > 0);
+                if (event.type === 'playing') initial = null;
+            };
+            document.addEventListener('loadedmetadata', restore, true);
+            document.addEventListener('play', restore, true);
+            document.addEventListener('playing', restore, true);
+        }
         document.addEventListener('playing', event => {
             const video = event.target;
             if (!event.isTrusted || !(video instanceof HTMLVideoElement) || video === active) return;
@@ -226,13 +251,13 @@ private struct OfficialPlayer: PlatformWebView {
             if (!event.isTrusted || video !== active || video.paused || video.seeking ||
                 video.error || video.readyState < 2) return;
             if (video.currentTime < chapterEnd) { boundarySent = false; return; }
-            if (!boundarySent) { boundarySent = true; report('ended'); }
+            if (!boundarySent) { boundarySent = true; finish(video); }
         }, true);
         document.addEventListener('ended', event => {
             const video = event.target;
             if (!event.isTrusted || video !== active || !video.ended || video.error || video.loop) return;
             active = null;
-            report('ended');
+            finish(video);
         }, true);
     })();
     """
@@ -241,7 +266,7 @@ private struct OfficialPlayer: PlatformWebView {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let failed: Binding<Bool>
         let started: () -> Void
-        let ended: () -> Void
+        let ended: (MusicLibrary.VideoAudio) -> Void
         var disposed = false
 
         init(_ player: OfficialPlayer) {
@@ -253,10 +278,12 @@ private struct OfficialPlayer: PlatformWebView {
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             let frame = message.frameInfo
             guard !disposed, !failed.wrappedValue, frame.isMainFrame,
-                  frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com",
-                  let event = message.body as? String else { return }
-            if event == "playing" { started() }
-            if event == "ended" { ended() }
+                  frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com" else { return }
+            if message.body as? String == "playing" { started(); return }
+            guard let event = message.body as? [String: Any], event["event"] as? String == "ended",
+                  let muted = event["muted"] as? Bool, let volume = event["volume"] as? Double,
+                  let audio = MusicLibrary.VideoAudio(muted: muted, volume: volume) else { return }
+            ended(audio)
         }
 
         func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,

@@ -112,14 +112,16 @@ struct PlaybackQueue {
 
 extension Track {
     /// The playback action can only return an official player URL or fail in Muse.
-    func playerURL(autoplay: Bool = true, danmaku: Bool = false, resolve: (URL) async throws -> VideoImport.Address = VideoImport.expandShortLink) async throws -> URL {
+    func playerURL(autoplay: Bool = true, danmaku: Bool = false, muted: Bool? = nil,
+                   resolve: (URL) async throws -> VideoImport.Address = VideoImport.expandShortLink) async throws -> URL {
         guard case let .video(link, start, _) = source else { throw ImportFailure.badURL }
         var address = try VideoImport.address(link.absoluteString)
         if address.id == nil { address = try await resolve(address.url) }
         guard let id = address.id else { throw MetadataError.badRedirect }
         let video = id.hasPrefix("av") ? "aid=\(id.dropFirst(2))" : "bvid=\(id)"
         let offset = start > 0 ? start : address.start
-        guard let url = URL(string: "https://player.bilibili.com/player.html?\(video)&p=\(address.page)&t=\(offset)&autoplay=\(autoplay ? 1 : 0)&danmaku=\(danmaku ? 1 : 0)") else { throw ImportFailure.badURL }
+        guard var url = URL(string: "https://player.bilibili.com/player.html?\(video)&p=\(address.page)&t=\(offset)&autoplay=\(autoplay ? 1 : 0)&danmaku=\(danmaku ? 1 : 0)") else { throw ImportFailure.badURL }
+        if let muted { url.append(queryItems: [URLQueryItem(name: "muted", value: muted ? "1" : "0")]) }
         return url
     }
 }

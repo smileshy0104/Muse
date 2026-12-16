@@ -93,6 +93,7 @@ import AVFoundation
         library.videoEnded(session: closed, continuous: true)
         try check(library.video == nil && library.videoRows.isEmpty, "关闭面板后迟到的结束通知不重开播放器")
         try checkVideoModes(in: folder.appending(path: "video-modes"))
+        try await checkVideoAudio(in: folder.appending(path: "video-audio"))
         var queue = PlaybackQueue()
         queue.start(list.tracks + [a], at: a.id, shuffle: false)
         try check(queue.tracks == [a,b,c] && queue.neighbor(forward: false) == nil, "队列排除视频、去重并保持原顺序")
@@ -159,6 +160,41 @@ import AVFoundation
         library.clearOthers()
         try check(library.queue.tracks == [c] && library.songs.count == 3, "清理队列不删除资料库歌曲")
         try check(library.remove(playlistID: list.id) && !library.playing && library.current == nil, "删除歌单后停止播放并清空队列")
+    }
+
+    @MainActor static func checkVideoAudio(in folder: URL) async throws {
+        let music = MusicLibrary(folder: folder)
+        let rows = try VideoImport.parse("BV1uT4y1P7CX", timestamps: "P1 甲\nP2 乙\nP3 丙")
+        let audible = MusicLibrary.VideoAudio(muted: false, volume: 0.25)!
+        let quiet = MusicLibrary.VideoAudio(muted: true, volume: 0.6)!
+        let zero = MusicLibrary.VideoAudio(muted: false, volume: 0)!
+        try check(MusicLibrary.VideoAudio(muted: false, volume: .nan) == nil &&
+                  MusicLibrary.VideoAudio(muted: false, volume: 1.1) == nil, "拒绝无效网页音量")
+        music.openVideo(rows[0], in: rows)
+        let first = music.videoSession
+        music.videoStarted(rows[0], session: first)
+        music.videoEnded(session: first, continuous: true, audio: audible)
+        let url = try await rows[1].playerURL(muted: music.initialVideoAudio?.startsMuted)
+        try check(music.video == rows[1] && music.initialVideoAudio == audible && url.query?.hasSuffix("&muted=0") == true,
+                  "自动连播继承音量，明确请求下一分 P 有声播放")
+        music.videoEnded(session: first, continuous: true, audio: quiet)
+        try check(music.initialVideoAudio == audible, "旧页面不能覆盖新分 P 的声音状态")
+        music.videoStarted(rows[1], session: music.videoSession)
+        music.videoEnded(session: music.videoSession, continuous: true, audio: quiet)
+        let mutedURL = try await rows[2].playerURL(muted: music.initialVideoAudio?.startsMuted)
+        try check(music.initialVideoAudio == quiet && mutedURL.query?.hasSuffix("&muted=1") == true,
+                  "主动静音后连播保持静音并保留原音量")
+        music.setVideoMode(.repeatOne)
+        music.videoStarted(rows[2], session: music.videoSession)
+        music.videoEnded(session: music.videoSession, continuous: true, audio: zero)
+        try check(music.video == rows[2] && music.initialVideoAudio == zero && zero.startsMuted,
+                  "单曲循环时音量为零不会突然出声")
+        music.selectVideo(rows[0].id)
+        try check(music.initialVideoAudio == nil, "手动选曲不套用过期的连播音量")
+        music.videoStarted(rows[0], session: music.videoSession)
+        music.videoEnded(session: music.videoSession, continuous: true, audio: audible)
+        music.closeVideo()
+        try check(music.initialVideoAudio == nil && music.volume == 1, "关闭视频清除临时声音状态且不影响本地音量")
     }
 
     @MainActor static func checkVideoModes(in folder: URL) throws {
