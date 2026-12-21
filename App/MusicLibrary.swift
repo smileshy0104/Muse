@@ -47,11 +47,25 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    // Only the sliders observe time updates. Each page owns a separate playhead.
+    // Keep frequent time updates out of the library view hierarchy.
     @MainActor final class VideoProgress: ObservableObject {
+        enum State { case loading, playing, buffering, paused, ended, failed }
+        @Published var state: State = .loading
+        @Published var audio = VideoAudio(muted: false, volume: 1)!
+        var session = UUID()
         @Published private(set) var elapsed: Double = 0
         @Published private(set) var duration: Double = 0
         var seek: ((Double) -> Void)?
+        var toggle: (() -> Void)?
+        var setAudio: ((VideoAudio) -> Void)?
+        var changeChapter: ((Int, Int?, UUID) -> Void)?
+
+        func disconnect() {
+            seek = nil
+            toggle = nil
+            setAudio = nil
+            changeChapter = nil
+        }
 
         func update(elapsed: Double, duration: Double) {
             guard elapsed.isFinite, duration.isFinite, duration >= 0, duration < Double(Int.max) else { return }
@@ -61,7 +75,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private(set) var videoProgress = VideoProgress()
-    private(set) var videoSession = UUID()
+    var videoSession: UUID { videoProgress.session }
     private(set) var initialVideoAudio: VideoAudio?
     private(set) var videoPlayRequested = false
     private var currentVideoAudio: VideoAudio?
@@ -79,6 +93,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var duration: TimeInterval { player?.duration ?? 0 }
     private(set) var readOnly = false
     private var lastGoodIndex: Data?
+    private let artwork: LibraryArtwork
     private var previousIndex: URL { folder.appending(path: "library-previous.json") }
     var hasLocalBackup: Bool { FileManager.default.fileExists(atPath: previousIndex.path) }
     private var playbackIndex: URL { folder.appending(path: "playback-v1.json") }
@@ -158,6 +173,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     init(folder: URL, preferences: UserDefaults? = nil) {
         self.folder = folder
+        self.artwork = LibraryArtwork(folder: folder)
         self.preferences = preferences
         super.init()
         videoMode = preferences?.string(forKey: "videoMode").flatMap(VideoMode.init(rawValue:)) ?? .ordered
@@ -174,7 +190,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if FileManager.default.fileExists(atPath: index.path) {
                 let bytes = try Data(contentsOf: index)
-                lists = try JSONDecoder().decode([Playlist].self, from: bytes)
+                lists = try artwork.decode(bytes)
                 lastGoodIndex = bytes
             }
         } catch {
@@ -264,7 +280,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let mode { setVideoMode(mode) }
         videoOriginal = rows
         arrangeVideos(around: selected)
-        selectVideo(selected.id)
+        if video != nil && (preferences?.object(forKey: "videoAutoplay") as? Bool ?? true) {
+            playVideo(selected.id)
+        } else {
+            selectVideo(selected.id)
+        }
     }
 
     private func arrangeVideos(around selected: Track) {
@@ -284,13 +304,42 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func videoAudioChanged(_ audio: VideoAudio, session: UUID) {
         guard session == videoSession, video != nil else { return }
         currentVideoAudio = audio
+        if videoProgress.audio != audio { videoProgress.audio = audio }
     }
 
     func stepVideo(forward: Bool) {
         guard let id = video?.id, let index = videoRows.firstIndex(where: { $0.id == id }) else { return }
         let target = index + (forward ? 1 : -1)
         guard videoRows.indices.contains(target) else { return }
-        selectVideo(videoRows[target].id, continuingWith: currentVideoAudio, requestPlay: true)
+        playVideo(videoRows[target].id)
+    }
+
+    func playVideo(_ id: UUID) {
+        switchVideo(to: id, audio: currentVideoAudio, manual: true)
+    }
+
+    func reloadVideo() {
+        if let video { selectVideo(video.id, continuingWith: currentVideoAudio, requestPlay: true) }
+    }
+
+    private func switchVideo(to id: UUID, audio: VideoAudio?, manual: Bool) {
+        guard let selected = videoRows.first(where: { $0.id == id }) else { return }
+        if let change = videoProgress.changeChapter, videoProgress.duration > 0,
+           videoProgress.state != .failed, let link = video?.link,
+           case let .video(target, start, end) = selected.source,
+           let current = try? VideoImport.address(link.absoluteString), current.id != nil,
+           let next = try? VideoImport.address(target.absoluteString),
+           current.id == next.id, current.page == next.page {
+            // Reuse the document, but give each chapter its own event identity.
+            videoProgress.session = UUID()
+            videoProgress.state = .loading
+            videoProgress.update(elapsed: 0, duration: 0)
+            startedSession = nil
+            video = selected
+            change(start, end, videoSession)
+        } else {
+            selectVideo(id, continuingWith: audio, requestPlay: manual)
+        }
     }
 
     func selectVideo(_ id: UUID, continuingWith audio: VideoAudio? = nil, requestPlay: Bool = false) {
@@ -303,9 +352,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func resetVideoSession() {
-        videoProgress.seek = nil
+        videoProgress.disconnect()
         videoProgress = VideoProgress()
-        videoSession = UUID()
         initialVideoAudio = nil
         currentVideoAudio = nil
         videoPlayRequested = false
@@ -323,6 +371,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func videoStarted(_ track: Track, session: UUID? = nil) {
         guard session == nil || session == videoSession,
               video?.id == track.id, video?.source == track.source else { return }
+        videoProgress.state = .playing
+        guard startedSession != videoSession else { return }
         startedSession = videoSession
         remember(track.id)
     }
@@ -332,8 +382,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func videoEnded(session: UUID, continuous: Bool, audio: VideoAudio? = nil) {
         guard session == videoSession, startedSession == session else { return }
         startedSession = nil
+        videoProgress.state = .ended
         guard continuous, !playing, let nextVideo else { return }
-        selectVideo(nextVideo.id, continuingWith: audio)
+        switchVideo(to: nextVideo.id, audio: audio ?? currentVideoAudio, manual: false)
     }
 
     func closeVideo() {
@@ -345,11 +396,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func commit(_ next: [Playlist]) throws {
         if readOnly { throw CocoaError(.fileWriteNoPermission) }
-        let bytes = try JSONEncoder().encode(next)
-        // Rotate only a version we successfully decoded or committed, never an unreadable file.
-        if let lastGoodIndex { try lastGoodIndex.write(to: previousIndex, options: .atomic) }
-        try bytes.write(to: index, options: .atomic)
-        lastGoodIndex = bytes
+        try artwork.save(next, rotatingBackup: lastGoodIndex != nil) { bytes in
+            if let lastGoodIndex { try lastGoodIndex.write(to: previousIndex, options: .atomic) }
+            try bytes.write(to: index, options: .atomic)
+            lastGoodIndex = bytes
+        }
         lists = next
         rebuildIndex()
         saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })

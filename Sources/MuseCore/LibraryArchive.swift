@@ -8,16 +8,21 @@ struct LibraryArchive {
         let format: String
         let version: Int
         let playlists: [Playlist]
+        var includesArtwork: Bool?
     }
-    static let limit = 32 * 1024 * 1024
+    static let limit = 128 * 1024 * 1024
     let playlists: [Playlist]
-    private init(_ lists: [Playlist]) { playlists = lists }
+    private let includesArtwork: Bool
+    private init(_ lists: [Playlist], includesArtwork: Bool = true) {
+        playlists = lists
+        self.includesArtwork = includesArtwork
+    }
 
     enum Failure: LocalizedError {
         case size, invalid, version, stale, audio
         var errorDescription: String? {
             switch self {
-            case .size: return "文件超过 32 MB 或曲目超过 10000 首。请分歌单传输。"
+            case .size: return "文件超过 128 MB 或曲目超过 10000 首。可关闭封面导出或分歌单传输。"
             case .invalid: return "文件不是有效的 Muse 备份，或包含无效的链接、封面、歌词或重复 ID。"
             case .version: return "此文件使用了其他版本的备份格式，请检查 Muse 版本。"
             case .stale: return "预览后资料库已变化，请重新选择文件并确认。"
@@ -26,15 +31,28 @@ struct LibraryArchive {
         }
     }
 
-    static func encode(_ lists: [Playlist]) throws -> Data {
+    static func encode(_ lists: [Playlist], includeArtwork: Bool = true) throws -> Data {
+        // Reject oversized artwork before allocating its full Base64 JSON representation.
+        var remaining = limit
+        func countArtwork(_ data: Data?) throws {
+            guard let data else { return }
+            remaining -= ((data.count + 2) / 3) * 4
+            if remaining < 0 { throw Failure.size }
+        }
         var portable = lists
         for i in portable.indices {
-            for j in portable[i].tracks.indices where portable[i].tracks[j].link == nil {
-                portable[i].tracks[j].source = .missingAudio
+            if !includeArtwork { portable[i].cover = nil }
+            try countArtwork(portable[i].cover)
+            for j in portable[i].tracks.indices {
+                if !includeArtwork { portable[i].tracks[j].cover = nil }
+                try countArtwork(portable[i].tracks[j].cover)
+                if portable[i].tracks[j].link == nil { portable[i].tracks[j].source = .missingAudio }
             }
         }
         try validate(portable)
-        let data = try JSONEncoder().encode(Envelope(format: "Muse", version: 1, playlists: portable))
+        let envelope = Envelope(format: "Muse", version: 1, playlists: portable,
+                                includesArtwork: includeArtwork ? nil : false)
+        let data = try JSONEncoder().encode(envelope)
         guard data.count <= limit else { throw Failure.size }
         return data
     }
@@ -59,14 +77,14 @@ struct LibraryArchive {
               envelope.format == "Muse" else { throw Failure.invalid }
         guard envelope.version == 1 else { throw Failure.version }
         try validate(envelope.playlists)
-        return Self(envelope.playlists)
+        return Self(envelope.playlists, includesArtwork: envelope.includesArtwork ?? true)
     }
 
     // Internal recovery only: unlike a portable archive, the previous on-device
     // index may refer to copies still present in this library's own sandbox.
     static func localBackup(in folder: URL) async throws -> Self {
         let url = folder.appending(path: "library-previous.json")
-        var lists = try JSONDecoder().decode([Playlist].self, from: Data(contentsOf: url))
+        var lists = try LibraryArtwork(folder: folder).decode(Data(contentsOf: url))
         try validate(lists, local: true)
         for i in lists.indices {
             for j in lists[i].tracks.indices {
@@ -148,11 +166,11 @@ struct LibraryArchive {
             let index = positions[incoming.id]
             var target = index.map { local[$0] } ?? incoming
             if index == nil { target.tracks = [] }
-            if target.name != incoming.name || target.cover != incoming.cover {
+            if target.name != incoming.name || (includesArtwork && target.cover != incoming.cover) {
                 result.conflicts += 1
                 if preferIncoming {
                     target.name = incoming.name
-                    target.cover = incoming.cover
+                    if includesArtwork { target.cover = incoming.cover }
                     result.updated += 1
                 }
             }
@@ -164,6 +182,7 @@ struct LibraryArchive {
                     let original = target.tracks[i]
                     guard original.link == song.link else { result.skipped += 1; continue }
                     song.source = original.source
+                    if !includesArtwork { song.cover = original.cover }
                     if original == song { result.unchanged += 1; continue }
                     result.conflicts += 1
                     if preferIncoming { target.tracks[i] = song; result.updated += 1 }
@@ -181,5 +200,104 @@ struct LibraryArchive {
         result.addedLists = fresh.count
         result.lists = fresh + result.lists
         return result
+    }
+}
+
+/// The only Data values in local playlists are cover thumbnails. External backups
+/// keep embedding bytes, while the local index can also read legacy Base64 covers.
+final class LibraryArtwork {
+    private let directory: URL
+    // Hash a bounded sample on every save. Equality still compares the full JPEG.
+    private struct Cover: Hashable {
+        let data: Data
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(data.count)
+            data.withUnsafeBytes { bytes in
+                let middle = bytes.count / 2
+                hasher.combine(bytes: UnsafeRawBufferPointer(rebasing: bytes[middle..<min(middle + 32, bytes.count)]))
+            }
+        }
+    }
+    private var files: [Cover: UUID] = [:]
+    private var previous: Set<UUID>?
+
+    init(folder: URL) {
+        directory = folder.appending(path: "Artwork", directoryHint: .isDirectory)
+    }
+
+    func decode(_ bytes: Data) throws -> [Playlist] {
+        var loaded: [UUID: Data] = [:]
+        var missing = false
+        let decoder = JSONDecoder()
+        decoder.dataDecodingStrategy = .custom { decoder in
+            let value = try decoder.singleValueContainer().decode(String.self)
+            guard value.hasPrefix("cover:") else {
+                guard let data = Data(base64Encoded: value) else { throw LibraryArchive.Failure.invalid }
+                return data
+            }
+            guard let id = UUID(uuidString: String(value.dropFirst(6))) else { throw LibraryArchive.Failure.invalid }
+            if let cover = loaded[id] { return cover }
+            let file = self.directory.appending(path: id.uuidString)
+            guard FileManager.default.fileExists(atPath: file.path) else {
+                missing = true
+                return Data()
+            }
+            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            loaded[id] = data
+            return data
+        }
+        var lists = try decoder.decode([Playlist].self, from: bytes)
+        if missing {
+            for i in lists.indices {
+                if lists[i].cover?.isEmpty == true { lists[i].cover = nil }
+                for j in lists[i].tracks.indices where lists[i].tracks[j].cover?.isEmpty == true {
+                    lists[i].tracks[j].cover = nil
+                }
+            }
+        }
+        for (id, data) in loaded { files[Cover(data: data)] = id }
+        return lists
+    }
+
+    // Commit new files before publishing their references. Keep the last index's
+    // artwork for recovery and retire only covers two successful saves old.
+    func save(_ lists: [Playlist], rotatingBackup: Bool, writeIndex: (Data) throws -> Void) throws {
+        var next: [Cover: UUID] = [:]
+        var created: [URL] = []
+        let encoder = JSONEncoder()
+        encoder.dataEncodingStrategy = .custom { data, encoder in
+            let id: UUID
+            let cover = Cover(data: data)
+            if let existing = next[cover] ?? self.files[cover] {
+                id = existing
+            } else {
+                if created.isEmpty {
+                    try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
+                }
+                id = UUID()
+                let file = self.directory.appending(path: id.uuidString)
+                try data.write(to: file, options: .atomic)
+                created.append(file)
+            }
+            next[cover] = id
+            var container = encoder.singleValueContainer()
+            try container.encode("cover:" + id.uuidString)
+        }
+        do {
+            try writeIndex(encoder.encode(lists))
+        } catch {
+            for file in created { try? FileManager.default.removeItem(at: file) }
+            throw error
+        }
+        let retained = Set(files.values)
+        files = next
+        guard rotatingBackup else { return }
+        // After a restart scan once, after replacing the old backup.
+        let candidates = previous ?? Set((try? FileManager.default.contentsOfDirectory(atPath: directory.path))?
+            .compactMap(UUID.init(uuidString:)) ?? [])
+        for id in candidates.subtracting(retained).subtracting(next.values) {
+            try? FileManager.default.removeItem(at: directory.appending(path: id.uuidString))
+        }
+        previous = retained
     }
 }

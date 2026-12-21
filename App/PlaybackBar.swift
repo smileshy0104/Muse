@@ -140,9 +140,11 @@ struct VideoSeekBar: View {
     var immersive = false
 
     var body: some View {
+        let session = progress.session
         PlaybackSlider(elapsed: progress.elapsed, length: progress.duration, immersive: immersive) { target in
+            guard session == progress.session else { return }
             progress.seek?(target)
-        }.id(ObjectIdentifier(progress))
+        }.id(session)
     }
 }
 

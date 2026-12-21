@@ -20,12 +20,61 @@ import AVFoundation
         catch is LibraryArchive.Failure { print("✓ \(message)") }
     }
 
+    static func checkArtwork(in folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let image = try Data(contentsOf: URL(fileURLWithPath: "App/Artwork/print3.jpg"))
+        guard let cover = CoverThumbnail.make(image) else { throw Failure.failed("缩略图") }
+        var row = Track(title: "甲", artist: "Muse", source: .missingAudio)
+        row.cover = cover
+        let original = Playlist(name: "旧资料库", tracks: [row], cover: cover)
+        let index = folder.appending(path: "library-v1.json")
+        let directory = folder.appending(path: "Artwork")
+        try JSONEncoder().encode([original]).write(to: index)
+        let library = MusicLibrary(folder: folder)
+        library.favorite(row)
+        let migrated = MusicLibrary(folder: folder)
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let old = try await migrated.previousLibrary()
+        try check(files.count == 1 && migrated.lists == library.lists && old.playlists == [original],
+                  "旧版内嵌封面去重，重启和上一版预览保留封面")
+        let light = try LibraryArchive.decode(LibraryArchive.encode([original], includeArtwork: false))
+        let merged = light.plan(against: migrated.lists, preferIncoming: true)
+        try check(light.playlists[0].cover == nil && light.playlists[0].tracks[0].cover == nil && merged.lists == [original],
+                  "不含封面备份更新收藏时保留本机歌单及曲目封面")
+        migrated.rename(original, to: "新名称")
+        let backup = try await migrated.previousLibrary()
+        try check(backup.playlists == library.lists, "上一版可读取独立封面")
+        let rotated = MusicLibrary(folder: folder)
+        try check(rotated.remove(playlistID: original.id), "删除含封面歌单")
+        let previous = try await rotated.previousLibrary()
+        try check(previous.playlists[0].cover == cover, "上一版仍引用的封面继续有效")
+        let clean = MusicLibrary(folder: folder)
+        try check(clean.add(Playlist(name: "空歌单", tracks: [])) && !FileManager.default.fileExists(atPath: files[0].path),
+                  "重启后轮换上一版时清理失去引用的封面")
+        try check(clean.add(original), "再次导入封面")
+        let current = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        try FileManager.default.removeItem(at: current[0])
+        let missing = MusicLibrary(folder: folder)
+        try check(!missing.readOnly && missing.songs.first?.id == row.id && missing.art(for: missing.songs[0]) == nil,
+                  "单个封面丢失时资料库仍可读写")
+        let rows = (0..<1000).map { i in
+            var track = Track(title: String(i), artist: "Muse", source: .missingAudio)
+            track.cover = cover
+            return track
+        }
+        let large = Playlist(name: "千首", tracks: rows)
+        let data = try LibraryArchive.encode([large])
+        let restored = try LibraryArchive.decode(data)
+        try check(restored.playlists == [large], "千首带封面歌单可完整导出和导入")
+    }
+
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let first = MusicLibrary(folder: root.appending(path: "A"))
         let destination = root.appending(path: "B")
         let second = MusicLibrary(folder: destination)
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkArtwork(in: root.appending(path: "artwork-test"))
         let audio = root.appending(path: "original.wav")
         do {
             let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!

@@ -260,9 +260,23 @@ import AVFoundation
         try check(music.videoRows == Array(rows.dropFirst()) && music.video == rows[3], "切换模式不会恢复已删除曲目")
         let chapters = try VideoImport.parse("BV1GJ411x7h7", timestamps: "00:00 一\n00:12 二\n00:22 三")
         music.openVideo(chapters[0], in: chapters)
+        let page = music.videoProgress
+        page.update(elapsed: 10, duration: 12)
+        var offset = -1
+        page.changeChapter = { start, _, _ in offset = start }
+        let oldSession = music.videoSession
         music.videoStarted(chapters[0], session: music.videoSession)
         music.videoEnded(session: music.videoSession, continuous: true)
         try check(music.video == chapters[1] && music.video?.link?.query == "p=1&t=12", "同一分 P 的时间戳切换到下一首起点")
+        try check(page === music.videoProgress && oldSession != music.videoSession && offset == 12,
+                  "同一分 P 连播复用页面并更新分曲事件标识")
+        music.videoStarted(chapters[1], session: music.videoSession)
+        music.videoEnded(session: oldSession, continuous: true)
+        try check(music.video == chapters[1], "旧分曲迟到的结束通知不会触发跳曲")
+        music.videoEnded(session: music.videoSession, continuous: false)
+        try check(page.state == .ended && music.video == chapters[1], "关闭连播时在当前分曲结束")
+        music.reloadVideo()
+        try check(page !== music.videoProgress && page.changeChapter == nil, "重新加载时释放旧网页控制器")
     }
 
     @MainActor static func main() async {

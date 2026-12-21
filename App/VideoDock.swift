@@ -14,7 +14,7 @@ struct VideoDock: View {
     @AppStorage("videoContinuous") private var continuous = true
 
     var body: some View {
-        let session = library.videoSession
+        let progress = library.videoProgress
         let rows = library.videoRows
         let index = rows.firstIndex { $0.id == track.id } ?? 0
         let landscapePhone = phoneLayout && width >= 520
@@ -25,15 +25,15 @@ struct VideoDock: View {
         let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
-            EmbeddedVideo(track: track, progress: library.videoProgress, audio: library.initialVideoAudio, requestPlay: library.videoPlayRequested,
+            EmbeddedVideo(track: track, progress: progress, audio: library.initialVideoAudio, requestPlay: library.videoPlayRequested,
                           audioChanged: { audio in
-                library.videoAudioChanged(audio, session: session)
+                library.videoAudioChanged(audio, session: progress.session)
             }, started: {
-                library.videoStarted(track, session: session)
+                if let current = library.video { library.videoStarted(current, session: progress.session) }
             }, ended: { audio in
-                library.videoEnded(session: session, continuous: autoplay && continuous, audio: audio)
-            })
-                .id(session).frame(width: playerWidth, height: playerWidth * 9 / 16)
+                library.videoEnded(session: progress.session, continuous: autoplay && continuous, audio: audio)
+            }, retry: library.reloadVideo)
+                .id(ObjectIdentifier(progress)).frame(width: playerWidth, height: playerWidth * 9 / 16)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -45,10 +45,11 @@ struct VideoDock: View {
                     Spacer(minLength: 0)
                     key("xmark.circle.fill", "关闭视频", library.closeVideo)
                 }
-                VideoSeekBar(progress: library.videoProgress)
+                VideoSeekBar(progress: progress)
                 HStack(spacing: 1) {
-                    key("backward.fill", "上一首") { select(index - 1) }.disabled(index == 0)
-                    key("forward.fill", "下一首") { select(index + 1) }.disabled(index + 1 >= rows.count)
+                    key("backward.fill", "上一首") { library.stepVideo(forward: false) }.disabled(index == 0)
+                    VideoPlayButton(progress: progress, retry: library.reloadVideo)
+                    key("forward.fill", "下一首") { library.stepVideo(forward: true) }.disabled(index + 1 >= rows.count)
                     key("list.bullet", "视频队列") { showingQueue = true }
                     modeMenu(compact: width < 750)
                     Spacer(minLength: 0)
@@ -57,9 +58,7 @@ struct VideoDock: View {
                     if width >= 620 && !phoneLayout {
                         key(expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", expanded ? "缩小" : "放大") { expanded.toggle() }
                     }
-                    key("arrow.up.right.square", "打开原视频") {
-                        if let url = track.link { library.closeVideo(); openURL(url) }
-                    }
+                    if !phoneLayout || width >= 360 { originalLink }
                 }
                 if !stacked && !phoneLayout {
                     if !autoplay || !continuous {
@@ -67,7 +66,7 @@ struct VideoDock: View {
                             .buttonStyle(.borderless)
                     } else if let next = library.nextVideo {
                         let repeating = next.id == track.id
-                        Button { library.selectVideo(next.id) } label: {
+                        Button { library.playVideo(next.id) } label: {
                             Label((repeating ? "再次播放 · " : "下一首 · ") + next.title,
                                   systemImage: repeating ? "repeat.1" : "forward.end.fill")
                                 .lineLimit(1).font(.callout)
@@ -91,7 +90,7 @@ struct VideoDock: View {
             NavigationStack {
                 List(rows) { item in
                     Button {
-                        library.selectVideo(item.id)
+                        library.playVideo(item.id)
                         showingQueue = false
                     } label: {
                         HStack {
@@ -104,7 +103,7 @@ struct VideoDock: View {
                 }.navigationTitle("视频队列 · " + (autoplay && continuous ? library.videoMode.title : "手动切换"))
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("重新加载当前视频") { showingQueue = false; select(index) }
+                            Button("重新加载当前视频") { showingQueue = false; library.reloadVideo() }
                         }
                         ToolbarItem(placement: .confirmationAction) { Button("完成") { showingQueue = false } }
                     }
@@ -115,14 +114,16 @@ struct VideoDock: View {
         }
     }
 
-    private func select(_ index: Int) {
-        guard library.videoRows.indices.contains(index) else { return }
-        library.selectVideo(library.videoRows[index].id)
+    private var originalLink: some View {
+        key("arrow.up.right.square", "打开原视频") {
+            if let url = track.link { library.closeVideo(); openURL(url) }
+        }
     }
 
     private func modeMenu(compact: Bool) -> some View {
         let mode = library.videoMode
         return Menu {
+            if phoneLayout && width < 360 { originalLink }
             Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
                 ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { option in
                     Label(option.title, systemImage: option.symbol).tag(option)
@@ -161,6 +162,49 @@ struct VideoDock: View {
     }
 }
 
+struct VideoPlayButton: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+    let retry: () -> Void
+
+    private var action: (icon: String, label: String) {
+        switch progress.state {
+        case .loading: return ("hourglass", "加载中")
+        case .playing: return ("pause.fill", "暂停")
+        case .buffering: return ("pause.fill", "缓冲中，点击暂停")
+        case .paused: return ("play.fill", "播放")
+        case .ended: return ("arrow.counterclockwise", "重新播放")
+        case .failed: return ("arrow.clockwise", "播放失败，点击重试")
+        }
+    }
+
+    var body: some View {
+        Button {
+            if progress.state == .failed { retry() }
+            else { progress.toggle?() }
+        } label: {
+            ZStack {
+                Circle().fill(.primary).frame(width: 36, height: 36)
+                Image(systemName: action.icon).font(.system(size: 16, weight: .bold))
+                    .blendMode(.destinationOut)
+            }.compositingGroup().frame(width: 40, height: 40).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(progress.state == .loading)
+            .help(action.label).accessibilityLabel(action.label)
+            .overlay {
+                if progress.state == .buffering {
+                    ProgressView().controlSize(.small).offset(x: 17, y: -14).allowsHitTesting(false)
+                }
+            }
+            .task(id: progress.state) {
+                guard progress.state == .loading || progress.state == .buffering else { return }
+                let session = progress.session
+                do { try await Task.sleep(for: .seconds(18)) } catch { return }
+                if progress.session == session && (progress.state == .loading || progress.state == .buffering) {
+                    progress.state = .failed
+                }
+            }
+    }
+}
+
 private struct EmbeddedVideo: View {
     let track: Track
     let progress: MusicLibrary.VideoProgress
@@ -171,7 +215,7 @@ private struct EmbeddedVideo: View {
     let ended: (MusicLibrary.VideoAudio) -> Void
     @MuseState private var url: URL?
     @MuseState private var failed = false
-    @MuseState private var retry = 0
+    let retry: () -> Void
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoDanmaku") private var danmaku = false
 
@@ -186,19 +230,21 @@ private struct EmbeddedVideo: View {
             if failed {
                 VStack(spacing: 10) {
                     Text("无法加载，请检查网络或更换链接").font(.caption).foregroundStyle(.white)
-                    Button("重新加载") { url = nil; failed = false; retry += 1 }.buttonStyle(.borderedProminent)
+                    Button("重新加载", action: retry).buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, chapterEnd: chapterEnd, progress: progress, audio: audio, requestPlay: requestPlay,
+                OfficialPlayer(url: url, chapterEnd: chapterEnd, progress: progress, audio: audio,
+                               requestPlay: requestPlay || (autoplay && audio != nil),
                                audioChanged: audioChanged, failed: $failed,
-                               started: started, ended: ended).id(retry)
+                               started: started, ended: ended)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.onChange(of: failed) { _, failed in
             if failed {
-                progress.seek = nil
+                progress.state = .failed
+                progress.disconnect()
                 progress.update(elapsed: 0, duration: 0)
             }
-        }.task(id: retry) {
+        }.task {
             do {
                 let target = try await track.playerURL(autoplay: requestPlay || autoplay, danmaku: danmaku,
                                                        muted: audio?.startsMuted ?? (requestPlay ? false : nil))
@@ -236,10 +282,11 @@ private struct OfficialPlayer: PlatformWebView {
     (() => {
         if (location.origin !== 'https://player.bilibili.com') return;
         let active = null;
-        const start = \(start);
-        const chapterEnd = \(chapterEnd.map(String.init) ?? "null");
+        let start = \(start);
+        let chapterEnd = \(chapterEnd.map(String.init) ?? "null");
         let boundarySent = false;
-        const report = message => window.webkit.messageHandlers.museMedia.postMessage(message);
+        let session = "\(progress.session.uuidString)";
+        const report = message => window.webkit.messageHandlers.museMedia.postMessage({ ...message, session });
         const reportAudio = (video, event) => report({ event, muted: video.muted, volume: video.volume });
         // Keep the UI timeline relative to the selected chapter, including resolved short links.
         let timeline = null;
@@ -264,7 +311,48 @@ private struct OfficialPlayer: PlatformWebView {
             const duration = lengthOf(video);
             if (duration <= 0) return;
             // Keep a drag to the right edge inside this song, even when paused.
+            boundarySent = false;
             video.currentTime = start + Math.max(0, Math.min(seconds, duration - 0.05));
+        };
+        const play = video => {
+            const selection = session;
+            video.play().catch(error => {
+                if (session === selection && error.name !== 'AbortError') report({ event: 'blocked' });
+            });
+        };
+        window.museToggle = () => {
+            const video = timeline;
+            if (!video?.isConnected) return;
+            if (!video.paused) { video.pause(); return; }
+            requested = false;
+            if (boundarySent || video.ended || video.currentTime < start) {
+                boundarySent = false;
+                video.currentTime = start;
+            }
+            play(video);
+        };
+        window.museAudio = (muted, volume) => {
+            if (!timeline?.isConnected) return;
+            initial = null;
+            timeline.volume = volume;
+            timeline.muted = muted;
+        };
+        window.museChapter = (offset, end, token) => {
+            const video = timeline;
+            if (!video?.isConnected || offset >= video.duration) {
+                video?.pause();
+                return false;
+            }
+            session = token;
+            start = offset;
+            chapterEnd = end;
+            boundarySent = false;
+            requested = false;
+            initial = null;
+            video.pause();
+            video.currentTime = start;
+            play(video);
+            return true;
         };
         // A hidden player may start muted even when the URL requests sound.
         // Hand off the previous settings only during startup, never after user input.
@@ -283,7 +371,7 @@ private struct OfficialPlayer: PlatformWebView {
                 const video = pendingVideo;
                 pendingVideo = null;
                 if (requested && video?.isConnected && video.paused && !video.ended) {
-                    video.play().catch(() => {});
+                    play(video);
                 }
             };
             document.addEventListener('pointerdown', cancel, true);
@@ -302,7 +390,7 @@ private struct OfficialPlayer: PlatformWebView {
                 if (event.type === 'playing') cancel(event);
                 if (requested && event.type === 'canplay' && video.paused && !video.ended) {
                     pendingVideo = video;
-                    report('ready');
+                    report({ event: 'ready' });
                 }
             };
             document.addEventListener('loadedmetadata', restore, true);
@@ -310,26 +398,45 @@ private struct OfficialPlayer: PlatformWebView {
             document.addEventListener('play', restore, true);
             document.addEventListener('playing', restore, true);
         }
+        for (const name of ['pause', 'waiting', 'canplay', 'error']) {
+            document.addEventListener(name, event => {
+                const video = event.target;
+                if (!event.isTrusted || !(video instanceof HTMLVideoElement)) return;
+                if (timeline && video !== timeline) return;
+                if (boundarySent || video.ended || video.seeking) return;
+                if (name === 'error') report({ event: 'error' });
+                else if (video.paused) reportAudio(video, 'paused');
+                else if (name === 'waiting') report({ event: 'waiting' });
+            }, true);
+        }
         document.addEventListener('playing', event => {
             const video = event.target;
-            if (!event.isTrusted || !(video instanceof HTMLVideoElement) || video === active) return;
+            if (!event.isTrusted || !(video instanceof HTMLVideoElement)) return;
+            if (boundarySent) {
+                boundarySent = false;
+                if (video.currentTime >= chapterEnd) video.currentTime = start;
+            }
             active = video;
             updateProgress(event);
             reportAudio(video, 'playing');
         }, true);
         document.addEventListener('volumechange', event => {
-            if (event.isTrusted && event.target === active) reportAudio(active, 'volume');
+            if (event.isTrusted && event.target === timeline) reportAudio(timeline, 'volume');
         }, true);
-        if (chapterEnd !== null) document.addEventListener('timeupdate', event => {
+        document.addEventListener('timeupdate', event => {
             const video = event.target;
-            if (!event.isTrusted || video !== active || video.paused || video.seeking ||
+            if (chapterEnd === null || !event.isTrusted || video !== active || video.paused || video.seeking ||
                 video.error || video.readyState < 2) return;
             if (video.currentTime < chapterEnd) { boundarySent = false; return; }
-            if (!boundarySent) { boundarySent = true; reportAudio(video, 'ended'); }
+            if (boundarySent) return;
+            boundarySent = true;
+            video.pause();
+            if (video.currentTime > chapterEnd) video.currentTime = chapterEnd;
+            reportAudio(video, 'ended');
         }, true);
         document.addEventListener('ended', event => {
             const video = event.target;
-            if (!event.isTrusted || video !== active || !video.ended || video.error || video.loop) return;
+            if (boundarySent || !event.isTrusted || video !== active || !video.ended || video.error || video.loop) return;
             active = null;
             reportAudio(video, 'ended');
         }, true);
@@ -359,13 +466,19 @@ private struct OfficialPlayer: PlatformWebView {
             let frame = message.frameInfo
             guard !disposed, !failed.wrappedValue, frame.isMainFrame,
                   frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com" else { return }
+            guard let event = message.body as? [String: Any], let kind = event["event"] as? String,
+                  event["session"] as? String == progress.session.uuidString else { return }
             // A background page's own autoplay can be denied even with autoplay=1.
-            if pendingPlay, message.body as? String == "ready", let view = message.webView {
+            if pendingPlay, kind == "ready", let view = message.webView {
                 pendingPlay = false
                 view.evaluateJavaScript("window.musePlaySelection?.()", in: frame, in: .defaultClient)
                 return
             }
-            guard let event = message.body as? [String: Any], let kind = event["event"] as? String else { return }
+            switch kind {
+            case "waiting": progress.state = .buffering; return
+            case "blocked", "error": progress.state = .failed; return
+            default: break
+            }
             if kind == "progress" {
                 guard let elapsed = event["elapsed"] as? Double, let duration = event["duration"] as? Double else { return }
                 progress.update(elapsed: elapsed, duration: duration)
@@ -378,6 +491,9 @@ private struct OfficialPlayer: PlatformWebView {
                 pendingPlay = false
                 audioChanged(audio)
                 started()
+            case "paused":
+                progress.state = .paused
+                audioChanged(audio)
             case "volume": audioChanged(audio)
             case "ended": ended(audio)
             default: break
@@ -429,6 +545,21 @@ private struct OfficialPlayer: PlatformWebView {
             guard seconds.isFinite else { return }
             view?.callAsyncJavaScript("window.museSeek?.(seconds)", arguments: ["seconds": seconds],
                                       in: nil, in: .defaultClient, completionHandler: nil)
+        }
+        progress.toggle = { [weak view] in
+            view?.evaluateJavaScript("window.museToggle?.()", in: nil, in: .defaultClient)
+        }
+        progress.setAudio = { [weak view] audio in
+            view?.callAsyncJavaScript("window.museAudio?.(muted, volume)",
+                arguments: ["muted": audio.muted, "volume": audio.volume], in: nil, in: .defaultClient, completionHandler: nil)
+        }
+        progress.changeChapter = { [weak view, weak progress] start, end, session in
+            let arguments: [String: Any] = ["offset": start, "end": end as Any? ?? NSNull(), "token": session.uuidString]
+            view?.callAsyncJavaScript("return window.museChapter?.(offset, end, token)", arguments: arguments,
+                                      in: nil, in: .defaultClient) { result in
+                guard let progress, progress.session == session else { return }
+                if (try? result.get() as? Bool) != true { progress.state = .failed }
+            }
         }
         view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: url, timeoutInterval: 15))

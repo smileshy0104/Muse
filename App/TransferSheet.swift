@@ -19,6 +19,7 @@ struct TransferSheet: View {
     let playlistID: UUID?
     @Environment(\.dismiss) private var dismiss
     @MuseState private var picking = false
+    @MuseState private var includeArtwork = true
     @MuseState private var exporting = false
     @MuseState private var busy = false
     @MuseState private var document: ArchiveDocument?
@@ -43,10 +44,11 @@ struct TransferSheet: View {
                         if let message { Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
                         if playlistID != nil, let list = selection.first { Text(list.name).font(.headline) }
                         LabeledContent("导出范围", value: "\(selection.count) 个歌单 · \(selection.reduce(0) { $0 + $1.tracks.count }) 首")
+                        Toggle("包含封面", isOn: $includeArtwork).disabled(busy)
                         Button(playlistID == nil ? "导出资料库备份" : "导出这个歌单", systemImage: "square.and.arrow.up", action: export)
                             .disabled(selection.isEmpty || busy)
                     } header: { Text("保存 JSON 文件") } footer: {
-                        Text("包含歌单、歌曲信息、收藏、视频链接、封面和歌词。文件未加密，不包含音频文件、文件路径或播放历史。分享前请确认内容。")
+                        Text("包含歌单、歌曲信息、收藏、视频链接和歌词。关闭封面可减小文件。文件未加密，不包含音频文件、文件路径或播放历史。分享前请确认内容。")
                     }
                     if playlistID == nil {
                         if library.hasLocalBackup {
@@ -121,13 +123,14 @@ struct TransferSheet: View {
 
     private func export() {
         let lists = selection
+        let withArtwork = includeArtwork
         busy = true
         failure = nil
         message = nil
         Task { @MainActor in
             defer { busy = false }
             do {
-                let data = try await Task.detached(priority: .userInitiated) { try LibraryArchive.encode(lists) }.value
+                let data = try await Task.detached(priority: .userInitiated) { try LibraryArchive.encode(lists, includeArtwork: withArtwork) }.value
                 document = ArchiveDocument(data: data)
                 exporting = true
             } catch { failure = error.localizedDescription }

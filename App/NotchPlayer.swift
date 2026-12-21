@@ -122,12 +122,13 @@ private struct NotchControls: View {
     let open: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var preview = false
+    @AppStorage("notchAlwaysVisible") private var alwaysVisible = false
     private var track: Track? { library.video ?? library.current }
     private var expanded: Bool { layout.expanded }
 
     var body: some View {
         let camera = layout.camera
-        let compact = preview && track != nil
+        let compact = (preview || alwaysVisible) && track != nil
         let width = compact ? camera.width + 84 : camera.width
         ZStack(alignment: .top) {
             if expanded {
@@ -139,8 +140,7 @@ private struct NotchControls: View {
                     PlaylistArt(data: library.art(for: track), size: min(20, camera.height * 0.65), seed: track.id)
                         .frame(width: 32)
                     Color.clear.frame(width: camera.width)
-                    Image(systemName: library.video == nil ? "waveform" : "play.rectangle.fill")
-                        .font(.system(size: 14, weight: .medium)).foregroundStyle(Color.muse)
+                    PlaybackIndicator(progress: library.videoProgress, localPlaying: library.playing)
                         .frame(width: 32)
                 }.frame(height: camera.height)
             }
@@ -185,18 +185,19 @@ private struct NotchControls: View {
                 }
                 if let video = library.video, let index = library.videoRows.firstIndex(where: { $0.id == video.id }) {
                     VideoSeekBar(progress: library.videoProgress, immersive: true).tint(.white)
-                    HStack(spacing: 20) {
+                    HStack(spacing: 10) {
                         videoButton(forward: false).disabled(index == 0)
-                        Button(action: open) {
-                            Label("打开 B 站播放器", systemImage: "play.rectangle")
-                                .font(.callout.weight(.medium)).padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(.white.opacity(0.13), in: Capsule())
-                        }
+                        VideoPlayButton(progress: library.videoProgress, retry: library.reloadVideo)
                         videoButton(forward: true).disabled(index + 1 >= library.videoRows.count)
+                        Spacer(minLength: 0)
+                        VideoVolume(progress: library.videoProgress)
                     }.frame(height: 42)
                 } else {
                     SeekBar(library: library, immersive: true).id(track.id).tint(.white)
-                    Transport(library: library, immersive: true)
+                    HStack(spacing: 10) {
+                        Transport(library: library, immersive: true)
+                        PlayerVolume(library: library).tint(.white)
+                    }
                 }
             } else {
                 Button(action: open) {
@@ -219,6 +220,43 @@ private struct NotchControls: View {
             Image(systemName: forward ? "forward.fill" : "backward.fill")
                 .frame(width: 36, height: 40).contentShape(Rectangle())
         }.accessibilityLabel(forward ? "下一首" : "上一首")
+    }
+}
+
+private struct PlaybackIndicator: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+    let localPlaying: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let active = localPlaying || progress.state == .playing
+        Image(systemName: active ? "waveform" : "pause.fill")
+            .font(.system(size: 14, weight: .medium)).foregroundStyle(Color.muse)
+            .symbolEffect(.variableColor.iterative, options: .repeating, isActive: active && !reduceMotion)
+    }
+}
+
+private struct VideoVolume: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+
+    var body: some View {
+        let audio = progress.audio
+        HStack(spacing: 5) {
+            Button {
+                let volume = audio.volume > 0 ? audio.volume : 0.5
+                if let value = MusicLibrary.VideoAudio(muted: !audio.startsMuted, volume: volume) {
+                    progress.setAudio?(value)
+                }
+            } label: {
+                Image(systemName: audio.startsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .frame(width: 28, height: 38).contentShape(Rectangle())
+            }.accessibilityLabel(audio.startsMuted ? "取消静音" : "静音")
+            Slider(value: Binding(get: { audio.startsMuted ? 0 : audio.volume }, set: { volume in
+                if let value = MusicLibrary.VideoAudio(muted: false, volume: volume) {
+                    progress.setAudio?(value)
+                }
+            }), in: 0...1).frame(width: 102).controlSize(.small).tint(.white).accessibilityLabel("视频音量")
+        }.disabled(progress.duration == 0)
     }
 }
 #endif
