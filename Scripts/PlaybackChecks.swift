@@ -191,8 +191,22 @@ import AVFoundation
                   "单曲循环时音量为零不会突然出声")
         music.selectVideo(rows[0].id)
         try check(music.initialVideoAudio == nil, "手动选曲不套用过期的连播音量")
+        let beforeStep = music.videoSession
+        music.videoAudioChanged(audible, session: beforeStep)
+        music.stepVideo(forward: true)
+        try check(music.video == rows[1] && music.videoPlayRequested && music.initialVideoAudio == audible,
+                  "刘海下一首主动播放并继承当前网页音量")
+        music.videoAudioChanged(quiet, session: music.videoSession)
+        music.videoAudioChanged(audible, session: beforeStep)
+        music.stepVideo(forward: false)
+        try check(music.video == rows[0] && music.videoPlayRequested && music.initialVideoAudio == quiet,
+                  "刘海上一首保留用户静音，忽略旧页面音量事件")
+        let atStart = music.videoSession
+        music.stepVideo(forward: false)
+        try check(music.videoSession == atStart, "队首点击上一首不重载")
         music.videoStarted(rows[0], session: music.videoSession)
         music.videoEnded(session: music.videoSession, continuous: true, audio: audible)
+        try check(!music.videoPlayRequested, "自动连播不继承手动播放请求")
         music.closeVideo()
         try check(music.initialVideoAudio == nil && music.volume == 1, "关闭视频清除临时声音状态且不影响本地音量")
     }

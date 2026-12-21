@@ -127,6 +127,30 @@ struct PlayerVolume: View {
 struct SeekBar: View {
     @ObservedObject var library: MusicLibrary
     var immersive = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.25, paused: !library.playing)) { _ in
+            PlaybackSlider(elapsed: library.elapsed, length: library.duration, immersive: immersive, seek: library.seek)
+        }
+    }
+}
+
+struct VideoSeekBar: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+    var immersive = false
+
+    var body: some View {
+        PlaybackSlider(elapsed: progress.elapsed, length: progress.duration, immersive: immersive) { target in
+            progress.seek?(target)
+        }.id(ObjectIdentifier(progress))
+    }
+}
+
+private struct PlaybackSlider: View {
+    let elapsed: Double
+    let length: Double
+    let immersive: Bool
+    let seek: (Double) -> Void
     @MuseState private var dragging: Double?
 
     private func time(_ seconds: Double) -> String {
@@ -135,21 +159,17 @@ struct SeekBar: View {
     }
 
     var body: some View {
-        // Refresh only the time ruler, not every row of the library.
-        TimelineView(.animation(minimumInterval: 0.25, paused: !library.playing)) { _ in
-            let length = library.duration
-            let value = min(dragging ?? library.elapsed, length)
-            HStack(spacing: 10) {
-                Text(time(value))
-                Slider(value: Binding(get: { value }, set: { dragging = $0 }), in: 0...max(0.01, length)) { active in
-                    if !active, let target = dragging {
-                        library.seek(to: target)
-                        dragging = nil
-                    }
-                }.controlSize(.small).disabled(length <= 0).accessibilityLabel("播放进度")
-                Text(time(length))
-            }.font(.caption.monospacedDigit()).foregroundStyle(immersive ? Color.white.opacity(0.85) : .secondary)
-        }
+        let value = min(dragging ?? elapsed, length)
+        HStack(spacing: 10) {
+            Text(time(value))
+            Slider(value: Binding(get: { value }, set: { dragging = $0 }), in: 0...max(0.01, length)) { active in
+                if !active, let target = dragging {
+                    seek(min(target, length))
+                    dragging = nil
+                }
+            }.controlSize(.small).disabled(length <= 0).accessibilityLabel("播放进度")
+            Text(length > 0 ? time(length) : "--:--")
+        }.font(.caption.monospacedDigit()).foregroundStyle(immersive ? Color.white.opacity(0.85) : .secondary)
     }
 }
 

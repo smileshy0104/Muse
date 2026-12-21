@@ -47,8 +47,24 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    // Only the sliders observe time updates. Each page owns a separate playhead.
+    @MainActor final class VideoProgress: ObservableObject {
+        @Published private(set) var elapsed: Double = 0
+        @Published private(set) var duration: Double = 0
+        var seek: ((Double) -> Void)?
+
+        func update(elapsed: Double, duration: Double) {
+            guard elapsed.isFinite, duration.isFinite, duration >= 0, duration < Double(Int.max) else { return }
+            if self.duration != duration { self.duration = duration }
+            self.elapsed = min(max(0, elapsed), duration)
+        }
+    }
+
+    private(set) var videoProgress = VideoProgress()
     private(set) var videoSession = UUID()
     private(set) var initialVideoAudio: VideoAudio?
+    private(set) var videoPlayRequested = false
+    private var currentVideoAudio: VideoAudio?
     private var startedSession: UUID?
     private var tracksByID: [UUID: Track] = [:]
     private var covers: [UUID: Data] = [:]
@@ -265,12 +281,35 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let video { arrangeVideos(around: video) }
     }
 
-    func selectVideo(_ id: UUID, continuingWith audio: VideoAudio? = nil) {
+    func videoAudioChanged(_ audio: VideoAudio, session: UUID) {
+        guard session == videoSession, video != nil else { return }
+        currentVideoAudio = audio
+    }
+
+    func stepVideo(forward: Bool) {
+        guard let id = video?.id, let index = videoRows.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + (forward ? 1 : -1)
+        guard videoRows.indices.contains(target) else { return }
+        selectVideo(videoRows[target].id, continuingWith: currentVideoAudio, requestPlay: true)
+    }
+
+    func selectVideo(_ id: UUID, continuingWith audio: VideoAudio? = nil, requestPlay: Bool = false) {
         guard let selected = videoRows.first(where: { $0.id == id }) else { return }
-        videoSession = UUID()
+        resetVideoSession()
         initialVideoAudio = audio
-        startedSession = nil
+        currentVideoAudio = audio
+        videoPlayRequested = requestPlay
         video = selected
+    }
+
+    private func resetVideoSession() {
+        videoProgress.seek = nil
+        videoProgress = VideoProgress()
+        videoSession = UUID()
+        initialVideoAudio = nil
+        currentVideoAudio = nil
+        videoPlayRequested = false
+        startedSession = nil
     }
 
     var nextVideo: Track? {
@@ -298,9 +337,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func closeVideo() {
-        videoSession = UUID()
-        initialVideoAudio = nil
-        startedSession = nil
+        resetVideoSession()
         video = nil
         videoRows = []
         videoOriginal = []
@@ -319,9 +356,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let id = video?.id {
             if let updated = tracksByID[id] {
                 if video?.source != updated.source {
-                    videoSession = UUID()
-                    initialVideoAudio = nil
-                    startedSession = nil
+                    resetVideoSession()
                 }
                 video = updated
                 videoRows = videoRows.compactMap { tracksByID[$0.id] }

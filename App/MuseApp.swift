@@ -8,19 +8,103 @@ typealias MuseState<Value> = SwiftUI.State<Value>
 @main
 @MainActor
 struct MuseApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(MuseAppDelegate.self) private var appDelegate
+    #endif
     @StateObject private var playback = SystemPlayback(library: MusicLibrary())
     private var library: MusicLibrary { playback.library }
     var body: some Scene {
         #if os(macOS)
         Window("Muse", id: "library") {
             LibraryView(library: library, phoneLayout: false).tint(.muse).frame(minWidth: 800, minHeight: 540)
+                .background(LibraryWindowBridge(appDelegate: appDelegate))
+                .onAppear { appDelegate.installNotchPlayer(library: library) }
         }.defaultSize(width: 1180, height: 800)
+        MenuBarExtra("Muse", systemImage: "music.note.list") {
+            Button("显示 Muse") { appDelegate.showLibrary() }
+            Divider()
+            Button("退出 Muse") { NSApp.terminate(nil) }
+        }
         Settings { MuseSettings(library: library).tint(.muse) }
         #else
         WindowGroup { LibraryView(library: library, phoneLayout: true).tint(.muse) }
         #endif
     }
 }
+
+#if os(macOS)
+@MainActor
+final class MuseAppDelegate: NSObject, NSApplicationDelegate {
+    weak var libraryWindow: NSWindow?
+    private var notchPlayer: NotchPlayer?
+
+    func installNotchPlayer(library: MusicLibrary) {
+        guard notchPlayer == nil else { return }
+        notchPlayer = NotchPlayer(library: library) { [weak self] in self?.showLibrary() }
+    }
+
+    func showLibrary() {
+        NSApp.activate()
+        libraryWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let libraryWindow, !libraryWindow.isVisible else { return true }
+        showLibrary()
+        return false
+    }
+}
+
+private struct LibraryWindowBridge: NSViewRepresentable {
+    let appDelegate: MuseAppDelegate
+
+    func makeNSView(context: Context) -> WindowView {
+        WindowView(appDelegate: appDelegate)
+    }
+
+    func updateNSView(_ view: WindowView, context: Context) {}
+
+    // Keep SwiftUI's window delegate in charge of everything except user close requests.
+    final class WindowView: NSView, NSWindowDelegate {
+        private let appDelegate: MuseAppDelegate
+        private weak var originalDelegate: NSWindowDelegate?
+
+        init(appDelegate: MuseAppDelegate) {
+            self.appDelegate = appDelegate
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if let window, window.delegate === self { window.delegate = originalDelegate }
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, window.delegate !== self else { return }
+            appDelegate.libraryWindow = window
+            originalDelegate = window.delegate
+            window.delegate = self
+        }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            // Preserve the embedded player and its current WebKit session.
+            sender.orderOut(nil)
+            return false
+        }
+
+        override func responds(to selector: Selector!) -> Bool {
+            super.responds(to: selector) || originalDelegate?.responds(to: selector) == true
+        }
+
+        override func forwardingTarget(for selector: Selector!) -> Any? {
+            originalDelegate?.responds(to: selector) == true ? originalDelegate : super.forwardingTarget(for: selector)
+        }
+    }
+}
+#endif
 
 @MainActor
 struct LibraryView: View {
