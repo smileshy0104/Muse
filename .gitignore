@@ -21,3 +21,6 @@ playback-v1.json
 library-previous.json
 library-unreadable-*.json
 *.lrc
+Windows/node_modules/
+Windows/dist/
+Windows/renderer/Muse.html

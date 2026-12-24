@@ -92,6 +92,7 @@ import AVFoundation
         library.closeVideo()
         library.videoEnded(session: closed, continuous: true)
         try check(library.video == nil && library.videoRows.isEmpty, "关闭面板后迟到的结束通知不重开播放器")
+        try checkVideoSeek()
         try checkVideoModes(in: folder.appending(path: "video-modes"))
         try await checkVideoAudio(in: folder.appending(path: "video-audio"))
         var queue = PlaybackQueue()
@@ -209,6 +210,31 @@ import AVFoundation
         try check(!music.videoPlayRequested, "自动连播不继承手动播放请求")
         music.closeVideo()
         try check(music.initialVideoAudio == nil && music.volume == 1, "关闭视频清除临时声音状态且不影响本地音量")
+    }
+
+    @MainActor static func checkVideoSeek() throws {
+        let progress = MusicLibrary.VideoProgress()
+        var requests: [UUID] = []
+        progress.sendSeek = { _, request in requests.append(request) }
+        progress.update(elapsed: 5, duration: 60)
+        progress.seek(to: 40)
+        progress.update(elapsed: 5.2, duration: 60)
+        try check(progress.elapsed == 40 && requests.count == 1, "点击后立即显示目标，忽略排队中的旧进度")
+        progress.seek(to: 12)
+        progress.update(elapsed: 40, duration: 60, request: requests[0])
+        try check(progress.elapsed == 12 && requests.count == 2, "连续点击只接受最后一次跳转")
+        progress.update(elapsed: 12, duration: 60, request: requests[1])
+        progress.update(elapsed: 12.5, duration: 60)
+        progress.seek(to: 12.51)
+        try check(progress.elapsed == 12.5 && requests.count == 2, "确认后继续更新进度，跳过极小的重复跳转")
+        progress.seek(to: 30)
+        progress.seekFailed(requests.last!)
+        try check(progress.elapsed == 12.5 && requests.count == 3, "跳转失败时恢复已确认的进度")
+        progress.seek(to: 25)
+        progress.session = UUID()
+        progress.update(elapsed: 0, duration: 10)
+        progress.update(elapsed: 25, duration: 60, request: requests.last)
+        try check(progress.elapsed == 0 && progress.duration == 10, "切换分曲后忽略上一首的跳转确认")
     }
 
     @MainActor static func checkVideoModes(in folder: URL) throws {

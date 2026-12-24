@@ -6,7 +6,6 @@ struct VideoDock: View {
     let track: Track
     var phoneLayout = false
     @MuseState private var width: CGFloat = 390
-    @Environment(\.openURL) private var openURL
     @MuseState private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var showingQueue = false
@@ -58,7 +57,6 @@ struct VideoDock: View {
                     if width >= 620 && !phoneLayout {
                         key(expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", expanded ? "缩小" : "放大") { expanded.toggle() }
                     }
-                    if !phoneLayout || width >= 360 { originalLink }
                 }
                 if !stacked && !phoneLayout {
                     if !autoplay || !continuous {
@@ -114,16 +112,9 @@ struct VideoDock: View {
         }
     }
 
-    private var originalLink: some View {
-        key("arrow.up.right.square", "打开原视频") {
-            if let url = track.link { library.closeVideo(); openURL(url) }
-        }
-    }
-
     private func modeMenu(compact: Bool) -> some View {
         let mode = library.videoMode
         return Menu {
-            if phoneLayout && width < 360 { originalLink }
             Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
                 ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { option in
                     Label(option.title, systemImage: option.symbol).tag(option)
@@ -305,14 +296,18 @@ private struct OfficialPlayer: PlatformWebView {
         for (const name of ['loadedmetadata', 'durationchange', 'timeupdate', 'seeked', 'pause', 'emptied']) {
             document.addEventListener(name, updateProgress, true);
         }
-        window.museSeek = seconds => {
+        window.museSeek = (seconds, request, token) => {
             const video = timeline;
-            if (!video?.isConnected || !Number.isFinite(seconds)) return;
+            if (session !== token || !video?.isConnected || !Number.isFinite(seconds)) return false;
             const duration = lengthOf(video);
-            if (duration <= 0) return;
+            if (duration <= 0) return false;
             // Keep a drag to the right edge inside this song, even when paused.
             boundarySent = false;
-            video.currentTime = start + Math.max(0, Math.min(seconds, duration - 0.05));
+            const target = Math.max(0, Math.min(seconds, duration - 0.05));
+            video.currentTime = start + target;
+            // Acknowledge in order with progress messages, even if playback is paused.
+            report({ event: 'progress', elapsed: target, duration, seekRequest: request });
+            return true;
         };
         const play = video => {
             const selection = session;
@@ -481,7 +476,8 @@ private struct OfficialPlayer: PlatformWebView {
             }
             if kind == "progress" {
                 guard let elapsed = event["elapsed"] as? Double, let duration = event["duration"] as? Double else { return }
-                progress.update(elapsed: elapsed, duration: duration)
+                let request = (event["seekRequest"] as? String).flatMap(UUID.init(uuidString:))
+                progress.update(elapsed: elapsed, duration: duration, request: request)
                 return
             }
             guard let muted = event["muted"] as? Bool, let volume = event["volume"] as? Double,
@@ -541,10 +537,14 @@ private struct OfficialPlayer: PlatformWebView {
         config.allowsInlineMediaPlayback = true
         #endif
         let view = WKWebView(frame: .zero, configuration: config)
-        progress.seek = { [weak view] seconds in
-            guard seconds.isFinite else { return }
-            view?.callAsyncJavaScript("window.museSeek?.(seconds)", arguments: ["seconds": seconds],
-                                      in: nil, in: .defaultClient, completionHandler: nil)
+        progress.sendSeek = { [weak view, weak progress] seconds, request in
+            guard let progress else { return }
+            guard let view else { progress.seekFailed(request); return }
+            let arguments: [String: Any] = ["seconds": seconds, "request": request.uuidString, "token": progress.session.uuidString]
+            view.callAsyncJavaScript("return window.museSeek?.(seconds, request, token)", arguments: arguments,
+                                     in: nil, in: .defaultClient) { [weak progress] result in
+                if (try? result.get() as? Bool) != true { progress?.seekFailed(request) }
+            }
         }
         progress.toggle = { [weak view] in
             view?.evaluateJavaScript("window.museToggle?.()", in: nil, in: .defaultClient)

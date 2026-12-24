@@ -1,0 +1,10 @@
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '..');
+const target = path.join(__dirname, 'renderer', 'Muse.html');
+fs.mkdirSync(path.dirname(target), { recursive: true });
+let html = fs.readFileSync(path.join(root, 'Prototypes', 'Muse.html'), 'utf8');
+const runtime = fs.readFileSync(path.join(__dirname, 'windows-runtime.js'), 'utf8');
+html = html.replace('</script>', '\n' + runtime + '\n</script>');
+fs.writeFileSync(target, html);
+console.log('Prepared Windows/renderer/Muse.html');

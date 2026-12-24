@@ -276,6 +276,7 @@ struct LibraryView: View {
                     ForEach(recent.prefix(10)) { song in
                         CoverCard(title: song.title, subtitle: song.artist, data: library.art(for: song), id: song.id,
                                   size: min(178, max(130, (width - 64) / 5))) { play(song, in: recent) }
+                            .contextMenu { deleteSongButton(song) }
                     }
                 }.padding(.vertical, 6)
             }.scrollIndicators(.hidden)
@@ -464,11 +465,15 @@ struct LibraryView: View {
         VStack(spacing: phoneLayout ? 6 : 0) {
             if let track = library.video {
                 VideoDock(library: library, track: track, phoneLayout: phoneLayout)
+                    .contextMenu { deleteSongButton(track) }
             } else if phoneLayout {
                 if let song = library.current {
                     PhoneMiniPlayer(library: library, song: song) { immersive = true }
                 }
-            } else { PlaybackBar(library: library) { immersive = true } }
+            } else {
+                PlaybackBar(library: library) { immersive = true }
+                    .contextMenu { if let song = library.current { deleteSongButton(song) } }
+            }
             if phoneLayout { PhoneTabs(selected: phone.tab) { phone.select($0) } }
         }
     }
@@ -519,8 +524,8 @@ struct LibraryView: View {
             Button("保存") { library.rename(list, to: newName) }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) {}
         }
-        .confirmationDialog("从资料库移除「\(removal?.title ?? "")」？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { item in
-            Button(item.song == nil ? "删除歌单及其中的曲目" : "移除歌曲", role: .destructive) {
+        .confirmationDialog("从资料库删除「\(removal?.title ?? "")」？", isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }), titleVisibility: .visible, presenting: removal) { item in
+            Button(item.song == nil ? "删除歌单及其中的曲目" : "删除歌曲", role: .destructive) {
                 if library.remove(playlistID: item.list.id, trackID: item.song?.id), item.song == nil {
                     phone.removeList(item.list.id)
                     if section == .list(item.list.id) { section = .home }
@@ -528,7 +533,7 @@ struct LibraryView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { item in
-            Text(item.hasFiles ? "同时清理应用内不再使用的音频副本。原始文件会保留。" : "将删除关联的收藏记录，原视频不受影响。")
+            Text(item.hasFiles ? "同时清理应用内不再使用的音频副本。原始文件会保留。" : "同时清除相关的收藏和最近播放记录。")
         }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             Task { @MainActor in
@@ -545,6 +550,14 @@ struct LibraryView: View {
         .alert("音乐库提示", isPresented: Binding(get: { library.problem != nil && !showingVideo }, set: { if !$0 { library.problem = nil } })) {
             Button("好", role: .cancel) { library.problem = nil }
         } message: { Text(library.problem ?? "") }
+    }
+
+    private func deleteSongButton(_ song: Track) -> some View {
+        Button("从资料库删除", systemImage: "trash", role: .destructive) {
+            if let list = library.lists.first(where: { $0.tracks.contains(where: { $0.id == song.id }) }) {
+                removal = Removal(list: list, song: song)
+            }
+        }
     }
 
     private func trackRow(_ song: Track, rows: [Track]) -> some View {
@@ -586,17 +599,15 @@ struct LibraryView: View {
                 } else if library.current != nil && library.queue.currentID != song.id {
                     Button("下一首播放", systemImage: "text.insert") { library.enqueueNext(song) }
                 }
-                Button("从资料库移除", systemImage: "trash", role: .destructive) {
-                    if let list = library.lists.first(where: { $0.tracks.contains(where: { $0.id == song.id }) }) {
-                        removal = Removal(list: list, song: song)
-                    }
-                }
+                Divider()
+                deleteSongButton(song)
             } label: { Image(systemName: "ellipsis").frame(width: phoneLayout ? 44 : 32, height: 44) }
                 #if os(macOS)
                 .menuStyle(.borderlessButton)
                 #endif
                 .fixedSize().accessibilityLabel("歌曲选项")
         }.padding(.vertical, 5).overlay(alignment: .bottom) { Divider().padding(.leading, 58).opacity(0.52) }
+            .contextMenu { deleteSongButton(song) }
     }
 }
 

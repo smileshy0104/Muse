@@ -52,25 +52,50 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         enum State { case loading, playing, buffering, paused, ended, failed }
         @Published var state: State = .loading
         @Published var audio = VideoAudio(muted: false, volume: 1)!
-        var session = UUID()
+        var session = UUID() {
+            didSet { pendingSeek = nil }
+        }
         @Published private(set) var elapsed: Double = 0
         @Published private(set) var duration: Double = 0
-        var seek: ((Double) -> Void)?
+        private var pendingSeek: UUID?
+        private var confirmedTime: Double = 0
+        var sendSeek: ((Double, UUID) -> Void)?
         var toggle: (() -> Void)?
         var setAudio: ((VideoAudio) -> Void)?
         var changeChapter: ((Int, Int?, UUID) -> Void)?
 
         func disconnect() {
-            seek = nil
+            pendingSeek = nil
+            sendSeek = nil
             toggle = nil
             setAudio = nil
             changeChapter = nil
         }
 
-        func update(elapsed: Double, duration: Double) {
+        func seek(to seconds: Double) {
+            guard seconds.isFinite, duration > 0, let sendSeek else { return }
+            let target = max(0, min(seconds, duration - 0.05))
+            guard abs(target - elapsed) > 0.05 else { return }
+            let request = UUID()
+            pendingSeek = request
+            elapsed = target
+            sendSeek(target, request)
+        }
+
+        func seekFailed(_ request: UUID) {
+            guard pendingSeek == request else { return }
+            pendingSeek = nil
+            elapsed = confirmedTime
+        }
+
+        func update(elapsed: Double, duration: Double, request: UUID? = nil) {
             guard elapsed.isFinite, duration.isFinite, duration >= 0, duration < Double(Int.max) else { return }
+            // Keep both sliders at the requested position until WebKit catches up.
+            guard request == pendingSeek else { return }
+            pendingSeek = nil
             if self.duration != duration { self.duration = duration }
-            self.elapsed = min(max(0, elapsed), duration)
+            confirmedTime = min(max(0, elapsed), duration)
+            if self.elapsed != confirmedTime { self.elapsed = confirmedTime }
         }
     }
 
