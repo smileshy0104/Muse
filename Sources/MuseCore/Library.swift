@@ -16,6 +16,8 @@ public struct Track: Codable, Identifiable, Equatable {
     /// Optional metadata extracted from an authorized local audio file.
     public var album: String?
     var lyrics: Lyrics?
+    /// SHA-256 of the entire audio file, shared with Windows portable backups.
+    var audioDigest: String?
     public var cover: Data?
 
     public init(title: String, artist: String, source: Source) {

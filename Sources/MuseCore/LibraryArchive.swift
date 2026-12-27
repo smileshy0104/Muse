@@ -149,6 +149,11 @@ struct LibraryArchive {
                 guard songIDs.insert(song.id).inserted, !song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       validCover(song.cover) else { throw Failure.invalid }
                 guard local || songIDs.count <= 10000 else { throw Failure.size }
+                if let digest = song.audioDigest {
+                    guard song.link == nil, digest.utf8.count == 64,
+                          digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+                    else { throw Failure.invalid }
+                }
                 switch song.source {
                 case .file: guard local && song.managedFilename != nil else { throw Failure.invalid }
                 case .missingAudio: break
@@ -230,6 +235,8 @@ struct LibraryArchive {
                     let original = target.tracks[i]
                     guard original.link == song.link else { result.skipped += 1; continue }
                     song.source = original.source
+                    // Metadata edits must never change the identity of a managed file.
+                    if !original.needsAudio || song.audioDigest == nil { song.audioDigest = original.audioDigest }
                     if !includesArtwork { song.cover = original.cover }
                     if original == song { result.unchanged += 1; continue }
                     result.conflicts += 1

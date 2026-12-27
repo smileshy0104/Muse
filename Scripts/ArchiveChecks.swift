@@ -74,6 +74,61 @@ import AVFoundation
         try check(restored.playlists == [large], "千首带封面歌单可完整导出和导入")
     }
 
+    static func checkAssociations(root: URL, song: Track, audio: URL) async throws {
+        let folder = root.appending(path: "association")
+        let library = MusicLibrary(folder: folder)
+        let sources = root.appending(path: "music")
+        let nested = sources.appending(path: "disc")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let renamed = nested.appending(path: "renamed.wav")
+        try FileManager.default.copyItem(at: audio, to: renamed)
+        let named = sources.appending(path: "旧歌.wav")
+        func clip(_ url: URL, frames: AVAudioFrameCount) throws {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+            let data = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+            data.frameLength = frames
+            data.floatChannelData![0].update(repeating: 0, count: Int(frames))
+            try AVAudioFile(forWriting: url, settings: format.settings).write(from: data)
+        }
+        try clip(named, frames: 900)
+        let old = Track(title: "旧歌", artist: "乙", source: .missingAudio)
+        let conflict = Track(title: "同名", artist: "丙", source: .missingAudio)
+        try clip(sources.appending(path: "同名.wav"), frames: 901)
+        try clip(nested.appending(path: "同名.wav"), frames: 902)
+        let list = Playlist(name: "待关联", tracks: [song, old, conflict])
+        let archive = try LibraryArchive.decode(LibraryArchive.encode([list]))
+        try library.merge(archive, previewedAgainst: [], preferIncoming: false)
+        let plan = try await library.previewAssociations([sources])
+        try check(plan.matches.map(\.id) == [song.id, old.id] && plan.matches.map(\.exact) == [true, false] &&
+                  plan.conflicts == 1 && library.songs.allSatisfy(\.needsAudio),
+                  "递归预览按内容识别改名文件，旧备份可核对歌名，跳过同名冲突")
+        try clip(named, frames: 920)
+        do {
+            try await library.attachAudio(plan.matches, roots: plan.roots)
+            throw Failure.failed("预览后文件变化")
+        } catch LibraryArchive.Failure.stale {
+            let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            try check(!files.contains { $0.hasSuffix(".wav") } && library.songs.allSatisfy(\.needsAudio),
+                      "第二个文件变化时撤销整批副本")
+        }
+        let fresh = try await library.previewAssociations([sources])
+        library.favorite(old)
+        do {
+            try await library.attachAudio(fresh.matches, roots: fresh.roots)
+            throw Failure.failed("预览过期")
+        } catch LibraryArchive.Failure.stale {
+            try check(library.track(id: old.id)?.liked == true, "过期关联不能覆盖收藏变动")
+        }
+        let final = try await library.previewAssociations([sources])
+        try await library.attachAudio(final.matches, roots: final.roots)
+        let restored = MusicLibrary(folder: folder)
+        try check(restored.songs.filter(\.needsAudio) == [conflict] && restored.songs.prefix(2).allSatisfy {
+            $0.audioDigest?.count == 64 && $0.managedFilename != nil
+        } && restored.track(id: old.id)?.liked == true, "批量确认后重启保留曲目身份、指纹和收藏")
+        let prior = try await restored.previousLibrary()
+        try check(prior.playlists[0].tracks.allSatisfy(\.needsAudio), "批量关联只产生一次备份")
+    }
+
     static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let first = MusicLibrary(folder: root.appending(path: "A"))
@@ -92,6 +147,14 @@ import AVFoundation
         }
         guard await first.importFiles([audio]) != nil, let song = first.songs.first,
               let name = song.managedFilename else { throw Failure.failed("初始化音频") }
+        let digest = try AudioImport.digest(audio)
+        try check(song.audioDigest == digest && digest.count == 64, "新导入文件记录完整音频指纹")
+        var legacy = first.lists
+        legacy[0].tracks[0].audioDigest = nil
+        let exported = try await first.exportArchive(legacy, includeArtwork: false)
+        let roundTrip = try LibraryArchive.decode(exported)
+        try check(roundTrip.playlists[0].tracks[0].audioDigest == digest, "旧版托管文件在导出时补充指纹")
+        try await checkAssociations(root: root, song: song, audio: audio)
         first.favorite(song)
         let lyrics = try Lyrics.parse(Data("[00:00]第一行\n[00:00.50]第二行".utf8))
         try first.setLyrics(lyrics, for: song.id)

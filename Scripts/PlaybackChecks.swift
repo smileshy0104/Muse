@@ -135,7 +135,6 @@ import AVFoundation
         try check(library.volume == 0, "静音")
         library.toggleMute()
         try check(library.volume == 0.35, "恢复静音前音量")
-        if CommandLine.arguments.contains("--no-output") { return }
         let suite = "MuseMixed-" + UUID().uuidString
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
@@ -151,6 +150,23 @@ import AVFoundation
         try check(mixed.nextVideo == c && mixed.videoNeighbor(forward: false) == a, "混合队列支持下一首优先和返回上一首")
         mixed.closeVideo()
         try check(mixed.current == a && !mixed.playing && mixed.video == nil, "关闭混合队列的在线面板后本地保持暂停")
+        mixed.seek(to: 0.8)
+        mixed.openVideo(video, in: list.tracks)
+        mixed.closeVideo()
+        try check(mixed.current == a && !mixed.playing && abs(mixed.elapsed - 0.8) < 0.02,
+                  "手动打开并关闭在线曲目后保留本地暂停位置")
+        mixed.choose(video)
+        mixed.enqueueNext(c)
+        let duringVideo = MusicLibrary(folder: folder, preferences: preferences)
+        try check(duringVideo.video == nil && duringVideo.current == a && abs(duringVideo.elapsed - 0.8) < 0.02 &&
+                  duringVideo.queue.tracks == [a, video, c, b],
+                  "在线期间退出后恢复混合顺序和本地暂停点")
+        mixed.closeVideo()
+        try check(abs(mixed.elapsed - 0.8) < 0.02, "从队列切到在线曲目也保留本地进度")
+        let restored = MusicLibrary(folder: folder, preferences: preferences)
+        try check(restored.current == a && abs(restored.elapsed - 0.8) < 0.02,
+                  "重启后保留混合队列返回位置")
+        if CommandLine.arguments.contains("--no-output") { return }
         mixed.play(a, in: list.tracks)
         mixed.seek(to: 1.4)
         try await waitFor { mixed.video == video }

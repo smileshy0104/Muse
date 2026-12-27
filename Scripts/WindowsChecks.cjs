@@ -90,6 +90,51 @@ test('同路径更新和同名冲突不依赖扫描顺序，恢复后优先按�
   assert.equal(plan.candidates[0], changed);
 });
 
+test('同时移动和替换原路径时优先按内容关联，支持互换路径', () => {
+  const a = { id: 0, kind: '本地', title: '甲', url: 'file:///D:/a.wav', digest: 'a'.repeat(64) };
+  const moved = { ...a, url: 'file:///D:/moved.wav' };
+  const changed = { title: '乙', url: a.url, digest: 'b'.repeat(64) };
+  for (const files of [[moved, changed], [changed, moved]]) {
+    const plan = library.planAudioImport([a], files);
+    assert.equal(plan.duplicates, 0);
+    assert.equal(plan.replacements.length, 1);
+    assert.equal(plan.replacements[0].file, moved);
+    assert.equal(plan.candidates[0], changed);
+  }
+  const b = { ...changed, id: 1, kind: '本地', url: moved.url };
+  const swap = library.planAudioImport([a, b], [changed, moved]);
+  assert.equal(swap.replacements.length, 2);
+  assert.ok(swap.replacements.every(({ original, file }) => original.digest === file.digest));
+  const unchanged = library.planAudioImport([a], [moved, a]);
+  assert.equal(unchanged.duplicates, 2);
+  assert.equal(unchanged.replacements.length, 0);
+  const pending = { ...a, url: '' };
+  const conflict = library.planAudioImport([pending, { ...pending, id: 1 }], [moved]);
+  assert.equal(conflict.ambiguous, 1);
+  assert.equal(conflict.duplicates, 0);
+  assert.equal(conflict.replacements.length, 0);
+});
+
+test('Apple 大写 UUID 往返合并保留共享关系、曲目数和原有指纹', () => {
+  const track = { id: 0, kind: '本地', title: '甲', archiveID: webcrypto.randomUUID(),
+    url: 'file:///D:/a.wav', digest: 'a'.repeat(64) };
+  const mixes = ['早', '晚'].map(name => ({ name, ids: [0], archiveID: webcrypto.randomUUID() }));
+  const original = { ...state, tracks: [track], mixes };
+  const apple = library.exportLibrary(original);
+  for (const list of apple.playlists) {
+    list.id = list.id.toUpperCase();
+    for (const row of list.tracks) row.id = row.id.toUpperCase();
+  }
+  const { next, added, linked } = mergeArchive(original, apple, () => false);
+  assert.equal(added + linked, 0);
+  assert.equal(next.mixes.length, 2);
+  assert.equal(next.tracks.length, 1);
+  assert.equal(next.tracks[0].digest, track.digest);
+  assert.equal(next.mixes[1].ids[0], 0);
+  apple.playlists[1].tracks.push({ ...apple.playlists[0].tracks[0], id: track.archiveID });
+  assert.throws(() => mergeArchive(original, apple, () => false), /ID 重复/);
+});
+
 test('保留三次修改，回退前保存当前库，写入失败回滚所有备份', () => {
   const { entries, key, store, storage, open } = fixture();
   for (let pos = 1; pos <= 5; pos++) assert.ok(store.persist({ ...state, pos }));

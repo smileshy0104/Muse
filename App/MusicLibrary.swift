@@ -15,7 +15,18 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     var mixedVideo: Bool { video != nil && queue.includesOnline && queue.currentID == video?.id }
     var videoRows: [Track] { mixedVideo ? queue.tracks : onlineRows }
     var mixedPlayback: Bool { preferences?.bool(forKey: "mixedPlayback") == true }
-    private var lastLocalID: UUID?
+    private struct LocalPosition {
+        let id: UUID
+        let seconds: TimeInterval
+        let counted: Bool
+    }
+    private var interruptedLocal: LocalPosition?
+
+    private func rememberLocalPosition(finished: Bool = false) {
+        guard let current else { return }
+        interruptedLocal = LocalPosition(id: current.id, seconds: finished ? 0 : elapsed,
+                                         counted: !finished && countedPlayback)
+    }
     @Published private(set) var videoMode: VideoMode = .ordered
     private var videoOriginal: [Track] = []
 
@@ -240,13 +251,17 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func rebuildIndex() {
         lastSearch = nil
+        let previous = songs
         songs = lists.flatMap(\.tracks)
         localSongs = songs.filter { $0.link == nil }
         likedSongs = songs.filter(\.liked)
         if phoneticCache.count > songs.count * 4 + lists.count * 2 { phoneticCache.removeAll() }
-        searchFields = songs.map { song in
-            let fields = [song.title, song.artist, song.album ?? ""]
-            return fields.joined(separator: " ") + " " + fields.map(searchable).joined(separator: " ")
+        // Favorites, lyrics and file associations change the rows but not their search text.
+        if !songs.elementsEqual(previous, by: { $0.title == $1.title && $0.artist == $1.artist && $0.album == $1.album }) {
+            searchFields = songs.map { song in
+                let fields = [song.title, song.artist, song.album ?? ""]
+                return fields.joined(separator: " ") + " " + fields.map(searchable).joined(separator: " ")
+            }
         }
         playlistFields = lists.map { searchable($0.name) }
         tracksByID.removeAll(keepingCapacity: true)
@@ -335,10 +350,19 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func checkpoint() {
-        guard restoreEnabled, !readOnly, queue.current?.link == nil else { return }
+        guard restoreEnabled, !readOnly else { return }
+        var localQueue = queue
+        var seconds = elapsed
+        if queue.current?.link != nil {
+            // Persist the local return point, never restart an online session on launch.
+            guard let position = interruptedLocal else { return }
+            localQueue.select(position.id)
+            guard localQueue.currentID == position.id else { return }
+            seconds = position.seconds
+        }
         do {
-            if let snapshot = queue.snapshot {
-                let saved = PlaybackState(queue: snapshot, seconds: elapsed, volume: volume, lastAudibleVolume: lastAudibleVolume)
+            if let snapshot = localQueue.snapshot {
+                let saved = PlaybackState(queue: snapshot, seconds: seconds, volume: volume, lastAudibleVolume: lastAudibleVolume)
                 guard saved != lastCheckpoint else { return }
                 try JSONEncoder().encode(saved).write(to: playbackIndex, options: .atomic)
                 lastCheckpoint = saved
@@ -396,7 +420,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard let selected = items.first(where: { $0.id == track.id && $0.link != nil }) else { return }
         if mixedPlayback, items.contains(where: { $0.managedFilename != nil }) {
             pause()
-            lastLocalID = current?.id
+            rememberLocalPosition()
             let order = mode ?? videoMode
             queue.start(items, at: track.id, shuffle: order == .shuffle, includeOnline: true)
             queue.repeatMode = order == .repeatOne ? .one : .off
@@ -541,6 +565,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         currentVideoAudio = audio
         videoPlayRequested = requestPlay
         video = selected
+        if mixedVideo { checkpoint() }
     }
 
     private func resetVideoSession(fallback: Bool = false) {
@@ -579,16 +604,23 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func closeVideo() {
+        let position = interruptedLocal
+        interruptedLocal = nil
         resetVideoSession()
         video = nil
         onlineRows = []
         videoOriginal = []
         if queue.current?.link != nil {
             let local = queue.tracks.filter { $0.managedFilename != nil }
-            if let previous = local.first(where: { $0.id == lastLocalID }) ?? local.first {
+            if let previous = local.first(where: { $0.id == position?.id }) ?? local.first {
                 queue.select(previous.id)
                 load(previous, autoplay: false)
+                if let position, position.id == previous.id, position.seconds < duration {
+                    player?.currentTime = position.seconds
+                    countedPlayback = position.counted
+                }
             } else { queue = PlaybackQueue() }
+            checkpoint()
         }
     }
 
@@ -626,6 +658,25 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if count != queue.tracks.count || previous != queue.currentID { checkpoint() }
     }
 
+    func exportArchive(_ selection: [Playlist], includeArtwork: Bool) async throws -> Data {
+        let directory = folder
+        return try await Task.detached(priority: .userInitiated) {
+            var portable = selection
+            // Older libraries have no fingerprint. Read only accessible managed copies.
+            for i in portable.indices {
+                for j in portable[i].tracks.indices {
+                    let track = portable[i].tracks[j]
+                    guard track.audioDigest == nil, let name = track.managedFilename else { continue }
+                    let file = directory.appending(path: name)
+                    guard let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                          attributes.isRegularFile == true, attributes.isSymbolicLink != true else { continue }
+                    portable[i].tracks[j].audioDigest = try? AudioImport.digest(file)
+                }
+            }
+            return try LibraryArchive.encode(portable, includeArtwork: includeArtwork)
+        }.value
+    }
+
     func previousLibrary(_ version: LibraryArchive.Backup = .previous) async throws -> LibraryArchive {
         try await LibraryArchive.localBackup(in: folder, version: version)
     }
@@ -658,34 +709,44 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if plan.hasChanges { try commit(plan.lists) }
     }
 
+    func previewAssociations(_ roots: [URL]) async throws -> AudioImport.AssociationPlan {
+        guard !readOnly, importProgress == nil else { throw LibraryArchive.Failure.stale }
+        importProgress = AudioImport.Progress()
+        defer { importProgress = nil }
+        let job = AudioImport(destination: folder, existing: [], roots: roots)
+        return try await job.associations(for: localSongs.filter(\.needsAudio)) { self.importProgress = $0 }
+    }
+
     func attachAudio(_ source: URL, to id: UUID) async throws {
-        guard tracksByID[id]?.needsAudio == true else { throw LibraryArchive.Failure.stale }
-        let ext = source.pathExtension.lowercased()
-        guard !ext.isEmpty, ext.count <= 12, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else {
-            throw LibraryArchive.Failure.audio
-        }
-        let name = UUID().uuidString + "." + ext
-        let copy = folder.appending(path: name)
+        guard let track = tracksByID[id], track.needsAudio else { throw LibraryArchive.Failure.stale }
+        let match = AudioImport.Association(track: track, file: source, previewDigest: nil)
+        try await attachAudio([match], roots: [source])
+    }
+
+    func attachAudio(_ matches: [AudioImport.Association], roots: [URL]) async throws {
+        guard !readOnly, importProgress == nil, !matches.isEmpty,
+              Set(matches.map(\.id)).count == matches.count else { throw LibraryArchive.Failure.stale }
+        importProgress = AudioImport.Progress()
+        defer { importProgress = nil }
+        let job = AudioImport(destination: folder, existing: [], roots: roots)
+        let copies = try await job.copyAssociations(matches) { self.importProgress = $0 }
         do {
-            try await Task.detached(priority: .userInitiated) {
-                let access = source.startAccessingSecurityScopedResource()
-                defer { if access { source.stopAccessingSecurityScopedResource() } }
-                let properties = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard properties.isRegularFile == true, properties.isSymbolicLink != true else { throw LibraryArchive.Failure.audio }
-                try FileManager.default.copyItem(at: source, to: copy)
-                try AudioImport.validateAudio(copy)
-            }.value
             try Task.checkCancellation()
+            guard matches.allSatisfy({ $0.track.needsAudio && tracksByID[$0.id] == $0.track }) else {
+                throw LibraryArchive.Failure.stale
+            }
+            let updates = Dictionary(uniqueKeysWithValues: copies.map { ($0.id, $0) })
             var next = lists
             for i in next.indices {
-                guard let j = next[i].tracks.firstIndex(where: { $0.id == id && $0.needsAudio }) else { continue }
-                next[i].tracks[j].source = .file(name)
-                try commit(next)
-                return
+                for j in next[i].tracks.indices {
+                    if let track = updates[next[i].tracks[j].id] { next[i].tracks[j] = track }
+                }
             }
-            throw LibraryArchive.Failure.stale
+            try commit(next)
         } catch {
-            try? FileManager.default.removeItem(at: copy)
+            for name in copies.compactMap(\.managedFilename) {
+                try? FileManager.default.removeItem(at: folder.appending(path: name))
+            }
             throw error
         }
     }
@@ -1082,10 +1143,10 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         load(track)
     }
 
-    func choose(_ track: Track) {
+    func choose(_ track: Track, finished: Bool = false) {
         guard queue.tracks.contains(where: { $0.id == track.id }) else { return }
         if mixedVideo { playVideo(track.id); return }
-        if let current { lastLocalID = current.id }
+        if track.link != nil { rememberLocalPosition(finished: finished) }
         queue.select(track.id)
         load(track)
     }
@@ -1263,7 +1324,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             if !flag, let current = self.current { self.skipUnavailable(current); return }
             if !self.stopAfterTrack(), let next = self.queue.neighbor(forward: true, automatic: true),
                next.link == nil || self.onlineAutoplayAllowed {
-                self.choose(next)
+                self.choose(next, finished: true)
             } else {
                 self.countedPlayback = false
                 audio.currentTime = 0

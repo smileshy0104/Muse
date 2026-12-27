@@ -228,6 +228,52 @@ private struct PlaylistSelection: View {
 }
 
 @MainActor
+private struct AudioAssociationPreview: View {
+    let plan: AudioImport.AssociationPlan
+    let confirm: ([AudioImport.Association]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var selected = Set<UUID>()
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text("找到 \(plan.matches.count) 首 · 冲突 \(plan.conflicts) 首 · 读取失败 \(plan.unreadable) 项")
+                    Text("已勾选内容一致的文件。仅歌名匹配的歌曲请逐首核对，冲突项可从歌曲信息手动关联。")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(plan.matches) { match in
+                    Toggle(isOn: Binding(get: { selected.contains(match.id) }, set: { enabled in
+                        if enabled { selected.insert(match.id) } else { selected.remove(match.id) }
+                    })) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(match.track.title) · \(match.track.artist)").font(.headline)
+                            Text(match.file.path(percentEncoded: false)).lineLimit(2).truncationMode(.middle)
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text(match.exact ? "内容一致" : "仅歌名匹配").font(.caption)
+                                .foregroundStyle(match.exact ? Color.secondary : Color.orange)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("批量关联音频")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关联 \(selected.count) 首") {
+                        confirm(plan.matches.filter { selected.contains($0.id) })
+                    }.disabled(selected.isEmpty)
+                }
+            }
+        }
+        .onAppear { selected = Set(plan.matches.filter(\.exact).map(\.id)) }
+        #if os(macOS)
+        .frame(width: 530, height: 520)
+        #endif
+    }
+}
+
+@MainActor
 struct LibraryView: View {
     @ObservedObject var library: MusicLibrary
     let phoneLayout: Bool
@@ -244,6 +290,8 @@ struct LibraryView: View {
     #endif
     @MuseState private var showingFiles = false
     @MuseState private var pickingFolder = false
+    @MuseState private var associating = false
+    @MuseState private var associationPlan: AudioImport.AssociationPlan?
     @MuseState private var audioTask: Task<Void, Never>?
     @MuseState private var importReport: ImportReport?
     @MuseState private var dragTarget = false
@@ -463,7 +511,9 @@ struct LibraryView: View {
             if !searching, let selected = playlist(section) { playlistHeader(selected, compact: width < 510) }
             else if !rows.isEmpty {
                 HStack {
-                    playActions(rows)
+                    if !searching && section == .missing {
+                        associationMenu.disabled(importing || library.importProgress != nil)
+                    } else { playActions(rows) }
                     Spacer()
                     if !searching && section == .recent {
                         Button("清空记录") { clearingHistory = true }.buttonStyle(.borderless)
@@ -491,8 +541,36 @@ struct LibraryView: View {
         Divider().padding(.leading, 36)
     }
 
-    private func pickMusic(folder: Bool = false) {
+    private var associationMenu: some View {
+        Menu("批量关联音频", systemImage: "link") {
+            Button("选择文件夹", systemImage: "folder") { pickMusic(folder: true, associate: true) }
+            Button("选择音频文件", systemImage: "music.note") { pickMusic(associate: true) }
+        }
+    }
+
+    private func runAssociation(_ roots: [URL], matches: [AudioImport.Association]? = nil) {
+        guard !importing, !roots.isEmpty else { return }
+        importing = true
+        audioTask = Task {
+            defer { importing = false; audioTask = nil }
+            do {
+                if let matches {
+                    try await library.attachAudio(matches, roots: roots)
+                    library.problem = "已关联 \(matches.count) 首本地歌曲。"
+                } else {
+                    let plan = try await library.previewAssociations(roots)
+                    if plan.matches.isEmpty {
+                        library.problem = "没有找到可唯一匹配的音频。冲突 \(plan.conflicts) 首，读取失败 \(plan.unreadable) 项。可在歌曲信息中手动关联。"
+                    } else { associationPlan = plan }
+                }
+            } catch is CancellationError { }
+            catch { library.problem = error.localizedDescription }
+        }
+    }
+
+    private func pickMusic(folder: Bool = false, associate: Bool = false) {
         guard !importing else { return }
+        associating = associate
         pickingFolder = folder
         showingFiles = true
     }
@@ -647,6 +725,7 @@ struct LibraryView: View {
                         Button("B 站链接", systemImage: "link") { showingVideo = true }
                         Button("复制本地音频到资料库", systemImage: "folder") { pickMusic() }
                         Button("导入文件夹", systemImage: "folder.badge.plus") { pickMusic(folder: true) }
+                        if library.localSongs.contains(where: \.needsAudio) { associationMenu }
                         Button("批量匹配 LRC 歌词", systemImage: "quote.bubble") { matchingLyrics = true }
                             .disabled(library.songs.isEmpty)
                         Divider()
@@ -869,9 +948,19 @@ struct LibraryView: View {
             }
         }
         .sheet(item: $importReport) { resultsView($0) }
+        .sheet(item: $associationPlan) { plan in
+            AudioAssociationPreview(plan: plan) { selected in
+                associationPlan = nil
+                runAssociation(plan.roots, matches: selected)
+            }
+        }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: pickingFolder ? [.folder] : [.audio],
                       allowsMultipleSelection: true) { result in
-            do { beginImport(try result.get()) }
+            do {
+                let urls = try result.get()
+                if associating { runAssociation(urls) }
+                else { beginImport(urls) }
+            }
             catch CocoaError.userCancelled { }
             catch { library.problem = error.localizedDescription }
         }

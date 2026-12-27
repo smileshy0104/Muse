@@ -197,7 +197,8 @@ function planAudioImport(tracks, files) {
     else if (!track.url) remember(pending, nameKey(track.title), track);
   }
 
-  // Check every existing path before considering moves, independent of scan order.
+  // Reserve unchanged files first. An occupied path alone is not proof that
+  // its original song is still there (renames and swaps can occur together).
   const seenPaths = new Set(), seenDigests = new Set();
   const candidates = [], replacements = [], unmatched = [];
   let duplicates = 0, ambiguous = 0;
@@ -205,22 +206,43 @@ function planAudioImport(tracks, files) {
     const path = audioPath(file.url);
     if (seenPaths.has(path)) { duplicates++; continue; }
     seenPaths.add(path);
-    if (!paths.has(path)) { unmatched.push(file); continue; }
     const original = paths.get(path);
+    if (!original || (original.digest && original.digest !== file.digest)) {
+      unmatched.push(file);
+      continue;
+    }
     seenDigests.add(file.digest);
-    if (original?.digest && original.digest !== file.digest) {
-      replacements.push({ original, file, reason: '原路径内容已变化' });
-    } else duplicates++;
+    duplicates++;
   }
-  const byTitle = [], names = new Map();
+
+  const remaining = [], matched = new Set();
   for (const file of unmatched) {
     if (seenDigests.has(file.digest)) { duplicates++; continue; }
     seenDigests.add(file.digest);
-    if (digests.has(file.digest)) {
-      const original = digests.get(file.digest);
-      if (original && !(original.url && seenPaths.has(audioPath(original.url)))) {
-        replacements.push({ original, file, reason: '文件内容一致' });
-      } else duplicates++;
+    if (!digests.has(file.digest)) {
+      remaining.push(file);
+      continue;
+    }
+    const original = digests.get(file.digest);
+    if (!original) {
+      ambiguous++;
+      candidates.push(file);
+      continue;
+    }
+    matched.add(original);
+    replacements.push({ original, file, reason: '文件内容一致' });
+  }
+
+  const byTitle = [], names = new Map();
+  for (const file of remaining) {
+    const original = paths.get(audioPath(file.url));
+    if (original === null) {
+      ambiguous++;
+      candidates.push(file);
+      continue;
+    }
+    if (original && !matched.has(original)) {
+      replacements.push({ original, file, reason: '原路径内容已变化' });
       continue;
     }
     const name = nameKey(file.title);
@@ -283,6 +305,12 @@ function exportLibrary(state) {
   return { format: 'Muse', version: 1, playlists, includesArtwork: false };
 }
 
+// Foundation writes uppercase UUIDs. Keep legacy non-UUID identifiers opaque.
+function archiveKey(id) {
+  return typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id)
+    ? id.toLowerCase() : id;
+}
+
 // Stage the entire merge first. No array from the current player may be mutated on failure.
 function mergeArchive(state, archive, validLyrics) {
   if (archive?.format !== 'Muse' || archive.version !== 1 || !Array.isArray(archive.playlists)) throw Error('无效的备份版本或格式');
@@ -290,48 +318,50 @@ function mergeArchive(state, archive, validLyrics) {
     order: state.order.slice(), favorites: state.favorites.slice() };
   const lists = new Map(next.mixes.map((list, i) => [list.name, i]));
   const locations = new Map();
-  const listIDs = new Map(next.mixes.map((list, i) => [list.archiveID, i]).filter(([id]) => id));
+  const listIDs = new Map(next.mixes.map((list, i) => [archiveKey(list.archiveID), i]).filter(([id]) => id));
   if (archive.playlists.length > 10000) throw Error('备份过大');
   const references = new Map();
   const linkedLists = [];
-  const trackIDs = new Map(next.tracks.filter(t => t.archiveID).map(t => [t.archiveID, t.id]));
+  const trackIDs = new Map(next.tracks.filter(t => t.archiveID).map(t => [archiveKey(t.archiveID), t.id]));
   let added = 0, duplicates = 0, missing = 0, linked = 0, count = 0;
   for (const list of archive.playlists) {
     if (!Array.isArray(list?.tracks)) throw Error('歌单格式无效');
     const name = typeof list.name === 'string' && list.name.trim() || '导入歌单';
-    let index = listIDs.get(list.id) ?? lists.get(name);
-    if (list.id && next.mixes[index]?.archiveID && next.mixes[index].archiveID !== list.id) index = undefined;
+    const listID = archiveKey(list.id);
+    let index = listIDs.get(listID) ?? lists.get(name);
+    if (list.id && next.mixes[index]?.archiveID && archiveKey(next.mixes[index].archiveID) !== listID) index = undefined;
     const ids = index === undefined ? [] : next.mixes[index].ids.slice();
-    const known = locations.get(list.id || name) ?? new Map();
-    if (!locations.has(list.id || name)) {
+    const known = locations.get(listID || name) ?? new Map();
+    if (!locations.has(listID || name)) {
       for (const id of ids) {
         const track = next.tracks[id];
         if (track.kind === 'B 站') known.set(videoPosition(track.url, track.start), id);
       }
-      locations.set(list.id || name, known);
+      locations.set(listID || name, known);
     }
     const priorIDs = new Set(ids);
     for (const item of list.tracks) {
       const video = item?.source?.video;
       if (++count > 10000 || (!video && !item?.source?.missingAudio)) throw Error('音源无效或备份过大');
-      if (item.id && references.has(item.id)) throw Error('曲目 ID 重复');
+      const trackID = archiveKey(item.id);
+      if (trackID && references.has(trackID)) throw Error('曲目 ID 重复');
       const url = video ? videoPosition(video._0 ?? video.url ?? video.link, video.start) : '';
       const start = video ? Number(video.start ?? new URL(url).searchParams.get('t') ?? 0) : 0;
       const end = video?.end ?? null;
       if (end !== null && (!Number.isSafeInteger(end) || end <= start)) throw Error('无效的分曲时间');
-      const existing = trackIDs.get(item.id) ?? known.get(url);
+      const existing = trackIDs.get(trackID) ?? known.get(url);
       if (existing !== undefined) {
         const track = next.tracks[existing];
         const original = track.kind === 'B 站' ? videoPosition(track.url, track.start) : '';
         if (original !== url) throw Error('曲目来源冲突');
-        if (item.id) references.set(item.id, existing);
+        if (trackID) references.set(trackID, existing);
         if (!priorIDs.has(existing)) { ids.push(existing); priorIDs.add(existing); linked++; }
         duplicates++;
         continue;
       }
       const id = next.tracks.length;
       priorIDs.add(id);
-      if (item.id) references.set(item.id, id);
+      if (trackID) references.set(trackID, id);
       if (video) known.set(url, id);
       const digest = !video && typeof item.audioDigest === 'string' && /^[a-f0-9]{64}$/.test(item.audioDigest)
         ? item.audioDigest : undefined;
@@ -352,8 +382,8 @@ function mergeArchive(state, archive, validLyrics) {
       next.mixes.push({ name, tag: '导入资料库', c: 0, ids });
     } else next.mixes[index] = { ...next.mixes[index], ids };
     if (list.id) {
-      listIDs.set(list.id, index);
-      next.mixes[index].archiveID = list.id;
+      listIDs.set(listID, index);
+      next.mixes[index].archiveID ??= list.id;
     }
     if (list.linkedIDs) linkedLists.push([index, list.linkedIDs]);
   }
@@ -361,7 +391,7 @@ function mergeArchive(state, archive, validLyrics) {
     const ids = next.mixes[index].ids;
     const seen = new Set(ids);
     for (const ref of refs) {
-      const id = references.get(ref);
+      const id = references.get(archiveKey(ref));
       if (id === undefined) throw Error('歌曲关联无效');
       if (!seen.has(id)) { ids.push(id); seen.add(id); linked++; }
     }

@@ -52,7 +52,7 @@ struct TransferSheet: View {
                         Button(playlistID == nil ? "导出资料库备份" : "导出这个歌单", systemImage: "square.and.arrow.up", action: export)
                             .disabled(selection.isEmpty || busy)
                     } header: { Text("保存 JSON 文件") } footer: {
-                        Text("包含歌单、歌曲信息、收藏、视频链接和歌词。关闭封面可减小文件。文件未加密，不包含音频文件、文件路径或播放历史。分享前请确认内容。")
+                        Text("包含歌单、歌曲信息、音频指纹、收藏、视频链接和歌词。关闭封面可减小文件。文件未加密，不包含音频文件、文件路径或播放历史。分享前请确认内容。")
                     }
                     if playlistID == nil {
                         if library.hasLocalBackup {
@@ -158,7 +158,7 @@ struct TransferSheet: View {
         Task { @MainActor in
             defer { busy = false }
             do {
-                let data = try await Task.detached(priority: .userInitiated) { try LibraryArchive.encode(lists, includeArtwork: withArtwork) }.value
+                let data = try await library.exportArchive(lists, includeArtwork: withArtwork)
                 document = ArchiveDocument(data: data)
                 exporting = true
             } catch { failure = error.localizedDescription }

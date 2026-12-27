@@ -20,6 +20,7 @@
     if (Array.isArray(saved.recent)) recent = saved.recent.filter(id => tracks[id]);
     if (Array.isArray(saved.order)) order = saved.order.filter(id => tracks[id]);
     current = saved.current === null ? null : tracks[saved.current]?.id ?? order[0] ?? ids[0] ?? null;
+    if (current !== null) order = playableQueue(order, current);
     if (Number.isFinite(saved.pos)) pos = Math.max(0, saved.pos);
     if (typeof saved.shuffled === 'boolean') shuffled = saved.shuffled;
     if (typeof saved.repeat === 'boolean') repeat = saved.repeat;
@@ -56,14 +57,20 @@
   };
   const originalSelect = select;
   const mixedPlayback = () => localStorage.getItem('muse-mixed-playback') === '1';
+  function playableQueue(queue, selected) {
+    const kind = tracks[selected]?.kind;
+    const separate = kind && kind !== '示例' && !mixedPlayback();
+    return queue.filter(id => {
+      const track = tracks[id];
+      return track && (track.kind !== '本地' || track.url) && (!separate || track.kind === kind);
+    });
+  }
+
   select = function (id, queue, auto) {
     if (!tracks[id]) return;
     if (tracks[id].kind === '本地' && !tracks[id].url) return attachAudio(tracks[id]);
     stopBili();
-    if (queue && !mixedPlayback() && tracks[id].kind !== '示例') {
-      queue = queue.filter(i => tracks[i].kind === tracks[id].kind);
-    }
-    originalSelect(id, queue?.filter(i => tracks[i].kind !== '本地' || tracks[i].url), auto);
+    originalSelect(id, queue && playableQueue(queue, id), auto);
     checkpoint();
   };
   let dragging = false;
@@ -472,8 +479,11 @@
     const selected = all('input[data-relink]:checked');
     if (!selected.length) return toast('请勾选需要更新的音频。');
     let resetCurrent = false;
-    for (const row of selected) {
-      const { original, file } = plan.replacements[Number(row.dataset.relink)];
+    const updates = selected.map(row => plan.replacements[Number(row.dataset.relink)]);
+    const moving = new Set(updates.map(update => update.original));
+    const occupied = new Set(tracks.filter(t => t.kind === '本地' && t.url && !moving.has(t)).map(t => audioPath(t.url)));
+    for (const { original, file } of updates) {
+      if (occupied.has(audioPath(file.url))) return toast('目标路径仍被占用，请同时勾选互换路径的歌曲。');
       if (tracks[original.id] !== original) return toast('歌曲已更改，请重新扫描。');
       if (original.id === current) resetCurrent = true;
       next.tracks[original.id] = { ...original, url: file.url, digest: file.digest, d: file.d || original.d };
@@ -490,10 +500,16 @@
   function showScanResults(failures) {
     plan = planAudioImport(tracks, scanned);
     plan.failures = failures;
+    // Recompute after relinking. Other new files can be imported independently.
+    const occupied = new Set(tracks.filter(t => t.kind === '本地' && t.url).map(t => audioPath(t.url)));
+    const proposed = plan.candidates;
+    plan.candidates = proposed.filter(file => !occupied.has(audioPath(file.url)));
+    const waiting = proposed.length - plan.candidates.length;
     const { candidates, duplicates, replacements, ambiguous } = plan;
-    if (!failures.length && candidates.length && !duplicates && !replacements.length && !ambiguous) return previewFiles();
+    if (!failures.length && candidates.length && !duplicates && !replacements.length && !ambiguous && !waiting) return previewFiles();
     const summary = '可导入 ' + candidates.length + ' 首，重复 ' + duplicates + ' 首，可更新 ' + replacements.length + ' 首，失败 ' + failures.length + ' 项。' +
-      (ambiguous ? '其中 ' + ambiguous + ' 个文件存在同名冲突。可作为新歌导入，或从歌曲菜单手动关联。' : '');
+      (waiting ? '另有 ' + waiting + ' 个文件的路径仍被占用，请先更新原曲目的关联。' : '') +
+      (ambiguous ? '其中 ' + ambiguous + ' 个文件存在匹配冲突，可从歌曲菜单手动关联。' : '');
     const moves = replacements.map(({ original, file, reason }, i) =>
       '<label class="row gap"><input type="checkbox" data-relink="' + i + '">' +
       '<span style="overflow-wrap:anywhere">' + esc(reason) + ' · ' + esc(original.title) + ' · ' + esc(original.artist) + ' → ' + esc(decodeURI(file.url)) + '</span></label>').join('');
@@ -607,6 +623,17 @@
   const originalAct = act;
   act = function (key) {
     const [command, value] = key.split(':');
+    if (['all', 'random', 'hero'].includes(command)) {
+      const available = playableQueue(command === 'hero' ? mixes[0].ids : visible);
+      if (!available.length) return toast('暂无可播放的歌曲，请先关联本地音频。');
+      shuffled = command === 'random';
+      const first = shuffled ? Math.floor(Math.random() * available.length) : 0;
+      return select(available[first], available);
+    }
+    if (command === 'later' && !playableQueue([Number(value)], current).length) {
+      closeSheet();
+      return toast(tracks[Number(value)]?.url ? '请先在设置中开启混合连播。' : '请先关联本地音频。');
+    }
     if (command === 'captionLogin' || command === 'captionRetry') {
       loadCaptions(song(), command === 'captionLogin');
       $('lines').innerHTML = lyricText();
@@ -735,7 +762,13 @@
       '<button class="pill" id="restorePrevious">恢复所选版本</button>' +
       (store.locked ? '<button class="pill" id="rebuild">保留损坏清单并新建资料库</button>' : ''));
     $('mixedPlayback').checked = mixedPlayback();
-    $('mixedPlayback').onchange = event => localStorage.setItem('muse-mixed-playback', event.target.checked ? '1' : '0');
+    $('mixedPlayback').onchange = event => {
+      localStorage.setItem('muse-mixed-playback', event.target.checked ? '1' : '0');
+      if (!event.target.checked && current !== null) {
+        order = playableQueue(order, current);
+        checkpoint();
+      }
+    };
     $('automaticChecks').checked = localStorage.getItem(updatesKey) === '1';
     $('automaticChecks').onchange = event => localStorage.setItem(updatesKey, event.target.checked ? '1' : '0');
     $('checkUpdates').onclick = () => checkUpdates(false);

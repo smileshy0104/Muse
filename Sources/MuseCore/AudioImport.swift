@@ -75,6 +75,17 @@ struct AudioImport {
         return Data(SHA256.hash(data: bytes))
     }
 
+    static func digest(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let bytes = try handle.read(upToCount: 512 * 1024), !bytes.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: bytes)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     struct Stamp: Codable, Equatable {
         let size: Int
         let modified: Date
@@ -163,7 +174,9 @@ struct AudioImport {
                         active -= 1
                     }
                     group.addTask {
-                        (index, await read(copy, source.deletingPathExtension().lastPathComponent))
+                        var track = await read(copy, source.deletingPathExtension().lastPathComponent)
+                        track.audioDigest = try? Self.digest(copy)
+                        return (index, track)
                     }
                     active += 1
                 } catch {
@@ -175,5 +188,105 @@ struct AudioImport {
             result.tracks = ordered.compactMap { $0 }
         }
         return result
+    }
+}
+
+extension AudioImport {
+    struct Association: Identifiable {
+        let track: Track
+        let file: URL
+        let previewDigest: String?
+        var id: UUID { track.id }
+        var exact: Bool { track.audioDigest != nil && track.audioDigest == previewDigest }
+    }
+
+    struct AssociationPlan: Identifiable {
+        let id = UUID()
+        let roots: [URL]
+        var matches: [Association] = []
+        var conflicts = 0
+        var unreadable = 0
+    }
+
+    // Scan without creating copies. A known fingerprint never falls back to the title.
+    func associations(for tracks: [Track], progress: @MainActor (Progress) -> Void) async throws -> AssociationPlan {
+        let scopes = roots.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
+        var plan = AssociationPlan(roots: roots)
+        var failures: [Failure] = []
+        var seen = Set<URL>()
+        let files = scan(roots, failures: &failures).filter { seen.insert($0.standardizedFileURL).inserted }
+        plan.unreadable = failures.count
+        func key(_ title: String) -> String {
+            title.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        var byDigest: [String: [Track]] = [:]
+        var byName: [String: [Track]] = [:]
+        for track in tracks {
+            if let digest = track.audioDigest { byDigest[digest, default: []].append(track) }
+            else { byName[key(track.title), default: []].append(track) }
+        }
+        var suggestions: [UUID: [Association]] = [:]
+        var conflicts = Set<UUID>()
+        for (index, file) in files.enumerated() {
+            try Task.checkCancellation()
+            await progress(Progress(completed: index, total: files.count, filename: file.lastPathComponent))
+            let title = key(file.deletingPathExtension().lastPathComponent)
+            if byDigest.isEmpty && byName[title] == nil { continue }
+            do {
+                let digest = try Self.digest(file)
+                guard let rows = byDigest[digest] ?? byName[title] else { continue }
+                guard rows.count == 1, let track = rows.first else {
+                    conflicts.formUnion(rows.map(\.id))
+                    continue
+                }
+                try Self.validateAudio(file)
+                suggestions[track.id, default: []].append(Association(track: track, file: file, previewDigest: digest))
+            } catch is CancellationError { throw CancellationError() }
+            catch { plan.unreadable += 1 }
+        }
+        for track in tracks {
+            guard let options = suggestions[track.id], let first = options.first else { continue }
+            if options.allSatisfy({ $0.previewDigest == first.previewDigest }) {
+                plan.matches.append(first)
+            } else { conflicts.insert(track.id) }
+        }
+        plan.conflicts = conflicts.count
+        try Task.checkCancellation()
+        return plan
+    }
+
+    func copyAssociations(_ matches: [Association], progress: @MainActor (Progress) -> Void) async throws -> [Track] {
+        let scopes = roots.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
+        var copies: [URL] = []
+        var updated: [Track] = []
+        do {
+            for (index, match) in matches.enumerated() {
+                try Task.checkCancellation()
+                let file = match.file
+                await progress(Progress(completed: index, total: matches.count, filename: file.lastPathComponent))
+                let ext = file.pathExtension.lowercased()
+                guard !ext.isEmpty, ext.count <= 12, ext.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+                    throw LibraryArchive.Failure.audio
+                }
+                _ = try fileSize(file)
+                let copy = destination.appending(path: UUID().uuidString + "." + ext)
+                copies.append(copy)
+                try FileManager.default.copyItem(at: file, to: copy)
+                _ = try fileSize(copy)
+                try Self.validateAudio(copy)
+                let digest = try Self.digest(copy)
+                if let expected = match.previewDigest, expected != digest { throw LibraryArchive.Failure.stale }
+                var track = match.track
+                track.source = .file(copy.lastPathComponent)
+                track.audioDigest = digest
+                updated.append(track)
+            }
+            return updated
+        } catch {
+            for copy in copies { try? FileManager.default.removeItem(at: copy) }
+            throw error
+        }
     }
 }
