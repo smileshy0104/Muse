@@ -24,7 +24,7 @@
 
 ## 下载安装
 
-[v1.0.0-rc.6 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.6)
+[v1.0.0-rc.7 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.7)
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
@@ -32,9 +32,9 @@
 | Windows 10 / 11 · x64 预览版 | [安装版][setup] · [免安装版][portable] | 运行 Setup 安装，或直接打开 Portable |
 | iPhone · iOS 17+ | [从源码运行](#mac-与-iphone) | 在 Mac 上使用 Xcode 构建，真机体验待验证 |
 
-[mac]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.6/Muse-1.0.0-rc.6-macOS-arm64.dmg
-[setup]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.6/Muse-1.0.0-rc.6-Windows-x64-Setup.exe
-[portable]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.6/Muse-1.0.0-rc.6-Windows-x64-Portable.exe
+[mac]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.7/Muse-1.0.0-rc.7-macOS-arm64.dmg
+[setup]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.7/Muse-1.0.0-rc.7-Windows-x64-Setup.exe
+[portable]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.7/Muse-1.0.0-rc.7-Windows-x64-Portable.exe
 
 **升级前**请先[导出资料库](#备份与恢复)，单独保存原音频，再退出旧版。Mac 上按 `⌘Q` 可完全退出。
 
