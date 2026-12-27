@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Combine
 
 // No user files, network or audible samples are involved in these checks.
 @main @MainActor struct ReliabilityChecks {
@@ -84,19 +85,51 @@ import AVFoundation
     static func testBatch(_ folder: URL) async throws {
         let library = MusicLibrary(folder: folder)
         let sources = (0..<9).map { folder.appending(path: "sample-\($0).wav") }
-        for url in sources {
+        for (index, url) in sources.enumerated() {
             let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
             let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
-            samples.frameLength = 800
+            samples.frameLength = AVAudioFrameCount(800 - index)
             samples.floatChannelData![0].update(repeating: 0, count: 800)
             try AVAudioFile(forWriting: url, settings: format.settings).write(from: samples)
         }
         let imported = await library.importFiles(sources)
         try check(imported != nil && library.songs.map(\.title) == sources.map { $0.deletingPathExtension().lastPathComponent }, "并发读取九份音频标签后保留原顺序")
         let before = try Set(FileManager.default.contentsOfDirectory(atPath: folder.path))
-        let rejected = await library.importFiles([sources[0], folder.appending(path: "absent.wav")])
+        let absent = folder.appending(path: "absent.wav")
+        let rejected = await library.importBatch([sources[0], absent])
         let after = try Set(FileManager.default.contentsOfDirectory(atPath: folder.path))
-        try check(rejected == nil && before == after && library.lists.count == 1, "批量导入中途失败不残留半份歌单或副本")
+        try check(rejected.duplicates == 1 && rejected.failures.count == 1 && rejected.playlistID == nil &&
+                  before == after && library.lists.count == 1, "重复和失败项不产生空歌单或残留文件")
+        let input = folder.appending(path: "album", directoryHint: .isDirectory)
+        let nested = input.appending(path: "disc2", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let single = nested.appending(path: "extra.wav")
+        try Data([1, 2, 3, 4]).write(to: single)
+        try FileManager.default.copyItem(at: single, to: nested.appending(path: "same.wav"))
+        try FileManager.default.copyItem(at: sources[2], to: input.appending(path: "renamed.wav"))
+        try Data([4]).write(to: input.appending(path: "cover.jpg"))
+        try FileManager.default.createSymbolicLink(at: input.appending(path: "loop"), withDestinationURL: input)
+        let partial = await library.importBatch([input, absent])
+        try check(partial.tracks.map(\.title) == ["extra"] && partial.duplicates == 2 && partial.failures.count == 1,
+                  "递归导入跳过非音频、符号链接、同批和已有的重复内容，保留成功项")
+        try Data([5, 6, 7, 8]).write(to: absent)
+        let retry = await library.importBatch(partial.failures.map(\.url), appendingTo: partial.playlistID)
+        try check(retry.tracks.count == 1 && retry.failures.isEmpty && library.songs.count == 11 &&
+                  retry.playlistID == partial.playlistID && library.lists.count == 2 &&
+                  library.lists.first?.tracks.map(\.title) == ["extra", "absent"], "重试成功后追加到原歌单，等长不同内容均可保留")
+        let recovered = MusicLibrary(folder: folder)
+        let duplicate = await recovered.importBatch([single])
+        try check(duplicate.duplicates == 1 && recovered.songs.count == 11, "重启后仍能识别已导入的音频")
+        let cancelLibrary = MusicLibrary(folder: folder.appending(path: "cancel"))
+        // Cancel synchronously from the progress event after the first copy.
+        let observer = cancelLibrary.$importProgress.sink { progress in
+            if progress?.completed == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        let cancelled = await Task { await cancelLibrary.importBatch(sources) }.value
+        observer.cancel()
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: folder.appending(path: "cancel").path)
+        try check(cancelled.playlistID == nil && cancelLibrary.importProgress == nil &&
+                  !leftovers.contains(where: { $0.hasSuffix(".wav") }), "取消导入清理本批副本并结束进度")
         library.favorite(library.songs[0])
         let backup = try await library.previousLibrary()
         try check(backup.playlists[0].tracks[0].managedFilename == library.songs[0].managedFilename, "内部备份能找回仍存在的托管音频引用")

@@ -33,10 +33,42 @@ function installTray() {
   ]));
   tray.on("double-click", () => { mainWindow?.show(); mainWindow?.focus(); });
 }
-ipcMain.handle("muse:pick-audio", async () => {
-  const result = await dialog.showOpenDialog(mainWindow, { title: "选择音乐文件", properties: ["openFile", "multiSelections"], filters: [{ name: "音频文件", extensions: ["mp3", "m4a", "wav", "flac", "aac", "ogg", "aiff"] }] });
-  return result.canceled ? [] : result.filePaths;
+const { extensions, scanAudio } = require('./audio-import.cjs');
+let audioScan;
+let failedPaths = [];
+ipcMain.handle('muse:scan-audio', async (event, source, dropped) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame || audioScan) return null;
+  const controller = new AbortController();
+  audioScan = controller;
+  try {
+    let paths;
+    if (source === 'drop') paths = dropped;
+    else if (source === 'retry') paths = failedPaths;
+    else {
+      const directory = source === 'folder';
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: directory ? '选择音乐文件夹' : '选择音乐文件',
+        properties: [directory ? 'openDirectory' : 'openFile', 'multiSelections'],
+        filters: directory ? [] : [{ name: '音频文件', extensions }]
+      });
+      if (result.canceled) return null;
+      paths = result.filePaths;
+    }
+    if (!paths?.length) return null;
+    const result = await scanAudio(paths, controller.signal, progress => {
+      if (!event.sender.isDestroyed()) event.sender.send('muse:scan-progress', progress);
+    });
+    if (controller.signal.aborted) return null;
+    failedPaths = result.failures;
+    return { files: result.files, failures: failedPaths.map(filename => path.basename(filename)) };
+  } finally {
+    audioScan = null;
+  }
 });
+ipcMain.on('muse:cancel-scan', event => {
+  if (event.senderFrame === mainWindow?.webContents.mainFrame) audioScan?.abort();
+});
+
 async function resolveShort(address) {
   const short = new URL(address);
   if (short.origin !== 'https://b23.tv' || !/^\/[A-Za-z0-9_-]+\/?$/.test(short.pathname)) return null;
@@ -172,9 +204,14 @@ ipcMain.handle("muse:export-backup", async (_event, payload) => {
 ipcMain.handle("muse:import-backup", async () => {
   const result = await dialog.showOpenDialog(mainWindow, { title: "导入 Muse 资料库备份", properties: ["openFile"], filters: [{ name: "Muse 备份", extensions: ["json"] }] });
   if (result.canceled || !result.filePaths[0]) return null;
-  try { return JSON.parse(await fs.promises.readFile(result.filePaths[0], "utf8")); } catch { return null; }
+  if ((await fs.promises.stat(result.filePaths[0])).size > 128 * 1024 * 1024) throw Error('Backup too large');
+  const archive = JSON.parse(await fs.promises.readFile(result.filePaths[0], 'utf8'));
+  if (!archive) throw Error('Invalid backup');
+  return archive;
 });
-app.whenReady().then(() => {
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(() => {
+  app.on('second-instance', () => { mainWindow?.show(); mainWindow?.focus(); });
   createWindow();
   installTray();
   for (const [accelerator, command] of [["MediaPlayPause", "toggle"], ["MediaPreviousTrack", "prev"], ["MediaNextTrack", "next"]]) globalShortcut.register(accelerator, () => sendCommand(command));

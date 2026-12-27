@@ -122,6 +122,16 @@ struct LibraryView: View {
     @MuseState private var showingSettings = false
     #endif
     @MuseState private var showingFiles = false
+    @MuseState private var pickingFolder = false
+    @MuseState private var audioTask: Task<Void, Never>?
+    @MuseState private var importReport: ImportReport?
+    @MuseState private var dragTarget = false
+    private struct ImportReport: Identifiable {
+        let id = UUID()
+        let batch: AudioImport.Result
+        let roots: [URL]
+        let playlistID: UUID?
+    }
     @MuseState private var matchingLyrics = false
     @MuseState private var transfer: TransferRequest?
     private struct TransferRequest: Identifiable {
@@ -268,7 +278,7 @@ struct LibraryView: View {
             if let featured { start(featured.tracks) } else { showingVideo = true }
         } browse: {
             if let featured { navigate(.list(featured.id)) }
-        } addFiles: { showingFiles = true }
+        } addFiles: { pickMusic() }
         let recent = library.recentSongs
         if !recent.isEmpty {
             heading("最近播放", .recent)
@@ -299,7 +309,7 @@ struct LibraryView: View {
             libraryShortcut(.recent, icon: "clock", count: library.recentTrackIDs.count)
             libraryShortcut(.local, icon: "folder", count: library.localSongs.count)
             heading("我的歌单", .playlists)
-            if library.lists.isEmpty { Text("点右上角的加号导入音乐。").foregroundStyle(.secondary) }
+            if library.lists.isEmpty { importActions(localOnly: false) }
             else { grid(library.lists, width: width) }
         } else if !searching && section == .home {
             home(width: width, songs: rows)
@@ -341,16 +351,111 @@ struct LibraryView: View {
         Divider().padding(.leading, 36)
     }
 
+    private func pickMusic(folder: Bool = false) {
+        guard !importing else { return }
+        pickingFolder = folder
+        showingFiles = true
+    }
+
+    private func beginImport(_ urls: [URL], roots: [URL]? = nil, appendingTo playlistID: UUID? = nil) {
+        guard !importing, !urls.isEmpty else { return }
+        importing = true
+        audioTask = Task {
+            defer { importing = false; audioTask = nil }
+            let batch = await library.importBatch(urls, roots: roots, appendingTo: playlistID)
+            if let id = batch.playlistID, id != playlistID { showImport(id) }
+            guard !Task.isCancelled, library.problem == nil else { return }
+            if !batch.failures.isEmpty || batch.duplicates > 0 {
+                importReport = ImportReport(batch: batch, roots: roots ?? urls, playlistID: batch.playlistID ?? playlistID)
+            } else if batch.tracks.isEmpty {
+                library.problem = "没有找到可导入的音频文件。"
+            }
+        }
+    }
+
+    private func resultsView(_ report: ImportReport) -> some View {
+        let batch = report.batch
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("导入结果").font(.title2.bold())
+            Text("已导入 \(batch.tracks.count) 首 · 重复 \(batch.duplicates) 首 · 失败 \(batch.failures.count) 项")
+            if !batch.failures.isEmpty {
+                List(batch.failures.indices, id: \.self) { index in
+                    let failure = batch.failures[index]
+                    VStack(alignment: .leading) {
+                        Text(failure.url.lastPathComponent).font(.headline)
+                        Text(failure.reason).foregroundStyle(.secondary).font(.callout)
+                    }
+                }.frame(minHeight: 150, maxHeight: 320)
+            }
+            HStack {
+                Spacer()
+                if !batch.failures.isEmpty {
+                    Button("重试失败项") {
+                        importReport = nil
+                        beginImport(batch.failures.map(\.url), roots: report.roots, appendingTo: report.playlistID)
+                    }
+                }
+                Button("完成") { importReport = nil }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(22)
+        #if os(macOS)
+        .frame(width: 440)
+        #endif
+    }
+
+    private var sleepMenu: some View {
+        Menu {
+            if let timer = library.sleepTimer {
+                switch timer {
+                case .deadline(let end): Text("将在 \(end.formatted(date: .omitted, time: .shortened)) 停止播放")
+                case .endOfTrack: Text("本曲结束后停止播放")
+                }
+                Button("取消定时") { library.setSleepTimer(nil) }
+                Divider()
+            }
+            ForEach([15, 30, 60], id: \.self) { minutes in
+                Button("\(minutes) 分钟后停止") {
+                    library.setSleepTimer(.deadline(Date().addingTimeInterval(Double(minutes * 60))))
+                }
+            }
+            Button("本曲结束后停止") { library.setSleepTimer(.endOfTrack) }
+        } label: {
+            Label("睡眠定时", systemImage: library.sleepTimer == nil ? "moon" : "moon.fill")
+        }.help("睡眠定时")
+    }
+
+    private func importActions(localOnly: Bool) -> some View {
+        VStack(spacing: 12) {
+            if !localOnly {
+                Button("粘贴 B 站链接", systemImage: "link") { showingVideo = true }
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("选择本地音频文件", systemImage: "folder") { pickMusic() }
+                .buttonStyle(.bordered)
+            Button("导入文件夹", systemImage: "folder.badge.plus") { pickMusic(folder: true) }
+                .buttonStyle(.borderless)
+            #if os(macOS)
+            Text("也可以把音频或文件夹拖到窗口中").font(.callout).foregroundStyle(.secondary)
+            #endif
+            DisclosureGroup("哪里可以获取音频文件？") {
+                Text("可以使用自己录制的音乐，或从音乐人提供的下载页保存 MP3、M4A 等文件，再回到这里选择。")
+                    .foregroundStyle(.secondary).padding(.top, 4)
+            }
+            .font(.callout).frame(maxWidth: 300)
+        }
+        .buttonBorderShape(.capsule).controlSize(.large).tint(.muse).disabled(importing)
+    }
+
     private func emptyMessage(_ page: SectionID, searching: Bool, rows: [Track], matches: [Playlist])
         -> (icon: String, title: String, hint: String)? {
         if searching {
             return rows.isEmpty && matches.isEmpty ? ("magnifyingglass", "没有匹配项", "试试其他歌名、歌手或歌单。") : nil
         }
         switch page {
-        case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "导入设备上的音频文件，即可离线播放。")
+        case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "选择设备上已保存的 MP3、M4A 等音频文件，可一次选择多首。")
         case .liked where rows.isEmpty: return ("heart", "还没有喜欢的歌曲", "点歌曲旁的爱心，就能在这里找到它。")
         case .recent where rows.isEmpty: return ("clock", "暂无播放记录", library.historyEnabled ? "最近听过的歌曲会出现在这里。" : "最近播放记录已在设置中关闭。")
-        case .all where rows.isEmpty: return ("music.note", "还没有歌曲", "用右上角的加号导入视频链接或本地音乐。")
+        case .all where rows.isEmpty: return ("music.note", "还没有歌曲", "用 B 站视频链接创建歌单，或从设备添加音频文件。")
         case .playlists where library.lists.isEmpty: return ("square.stack", "还没有歌单", "导入音乐后，新歌单会出现在这里。")
         case .search: return ("magnifyingglass", "搜索资料库", "输入歌曲、歌手、专辑或歌单名称。")
         default: return nil
@@ -374,10 +479,8 @@ struct LibraryView: View {
                             .padding(.bottom, 6)
                         Text(message.title).font(.title2.bold()).foregroundStyle(.primary)
                         Text(message.hint).font(.body).foregroundStyle(.secondary)
-                        if destination == .local && !searching {
-                            Button("导入本地音乐", systemImage: "plus") { showingFiles = true }
-                                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
-                                .controlSize(.large).tint(.muse).disabled(importing).padding(.top, 10)
+                        if !searching && [.all, .local, .playlists].contains(destination) {
+                            importActions(localOnly: destination == .local).padding(.top, 10)
                         }
                     }.multilineTextAlignment(.center).frame(maxWidth: 380).padding(20)
                         .frame(maxWidth: .infinity, minHeight: max(0, proxy.size.height - proxy.safeAreaInsets.top - proxy.safeAreaInsets.bottom), alignment: .center)
@@ -392,12 +495,14 @@ struct LibraryView: View {
         }
         .navigationTitle(query.isEmpty ? title(destination) : "搜索资料库")
         .toolbar {
+            ToolbarItem(placement: .primaryAction) { sleepMenu }
             ToolbarItem(placement: .primaryAction) {
                 if importing { ProgressView().controlSize(.small) }
                 else {
                     Menu {
                         Button("B 站链接", systemImage: "link") { showingVideo = true }
-                        Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
+                        Button("复制本地音频到资料库", systemImage: "folder") { pickMusic() }
+                        Button("导入文件夹", systemImage: "folder.badge.plus") { pickMusic(folder: true) }
                         Button("批量匹配 LRC 歌词", systemImage: "quote.bubble") { matchingLyrics = true }
                             .disabled(library.songs.isEmpty)
                         Divider()
@@ -466,6 +571,20 @@ struct LibraryView: View {
 
     private var playbackInset: some View {
         VStack(spacing: phoneLayout ? 6 : 0) {
+            if let progress = library.importProgress {
+                HStack(spacing: 12) {
+                    if progress.total == 0 {
+                        ProgressView().controlSize(.small)
+                        Text("正在查找音频…")
+                    } else {
+                        ProgressView(value: Double(progress.completed), total: Double(progress.total)).frame(maxWidth: 120)
+                        Text("\(progress.completed + 1) / \(progress.total)").monospacedDigit()
+                        Text(progress.filename).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("取消") { audioTask?.cancel() }
+                }.padding(12).background(.regularMaterial)
+            }
             if let track = library.video {
                 VideoDock(library: library, track: track, phoneLayout: phoneLayout)
                     .contextMenu { deleteSongButton(track) }
@@ -490,6 +609,18 @@ struct LibraryView: View {
             PhonePlayer(library: library) { immersive = false }
         }
         #else
+        .dropDestination(for: URL.self) { urls, _ in
+            guard !importing, !immersive, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            beginImport(urls)
+            return true
+        } isTargeted: { dragTarget = $0 }
+        .overlay {
+            if dragTarget && !importing && !immersive {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color.muse, style: StrokeStyle(lineWidth: 3, dash: [8, 5]))
+                    .padding(8).allowsHitTesting(false)
+            }
+        }
         .disabled(immersive).accessibilityHidden(immersive)
         .overlay {
             if immersive, let song = library.current, library.video == nil {
@@ -551,17 +682,12 @@ struct LibraryView: View {
                 catch { library.problem = error.localizedDescription }
             }
         }
-        .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            Task { @MainActor in
-                do {
-                    let urls = try result.get()
-                    importing = true
-                    defer { importing = false }
-                    if let id = await library.importFiles(urls) {
-                        showImport(id)
-                    }
-                } catch { library.problem = error.localizedDescription }
-            }
+        .sheet(item: $importReport) { resultsView($0) }
+        .fileImporter(isPresented: $showingFiles, allowedContentTypes: pickingFolder ? [.folder] : [.audio],
+                      allowsMultipleSelection: true) { result in
+            do { beginImport(try result.get()) }
+            catch CocoaError.userCancelled { }
+            catch { library.problem = error.localizedDescription }
         }
         .alert("音乐库提示", isPresented: Binding(get: { library.problem != nil && !showingVideo }, set: { if !$0 { library.problem = nil } })) {
             Button("好", role: .cancel) { library.problem = nil }

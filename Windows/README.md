@@ -1,6 +1,6 @@
 # Muse Windows 客户端
 
-Windows 端采用 Electron 外壳。prepare.cjs 在启动或打包前将 Prototypes/Muse.html、App/BiliAudio.js 和 Windows/windows-runtime.js 合并到 renderer/Muse.html。
+Windows 端采用 Electron 外壳。prepare.cjs 在启动或打包前将 Prototypes/Muse.html、App/BiliAudio.js、Windows/library.js 和 Windows/windows-runtime.js 合并到 renderer/Muse.html。主进程通过 audio-import.cjs 扫描本地音频。
 
 ## 开发运行
 
@@ -9,6 +9,8 @@ Windows 端采用 Electron 外壳。prepare.cjs 在启动或打包前将 Prototy
     cd Windows
     npm install
     npm start
+
+在仓库根目录运行 `node --test Scripts/WindowsChecks.cjs` 可检查资料库恢复、备份合并、音频扫描和播放重试。
 
 ## 打包
 

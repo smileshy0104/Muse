@@ -1,17 +1,10 @@
 (function () {
   if (!window.museWindows) return;
-  const stateKey = 'muse-windows-state-v1';
+  const store = createLibraryStore(localStorage, toast);
+  const persist = store.persist;
+  const checkpoint = () => store.checkpoint(snapshot());
   const fileURL = value => /^file:/i.test(value) ? value : 'file:///' + String(value).split(String.fromCharCode(92)).join('/').replace(/^\/+/, '').split(' ').join('%20');
   const snapshot = () => ({ tracks, mixes, favorites: [...favorites], recent, order, current, pos, shuffled, repeat, volume, previousVolume });
-  function persist(state = snapshot()) {
-    try {
-      localStorage.setItem(stateKey, JSON.stringify(state));
-      return true;
-    } catch {
-      toast('资料库保存失败，请检查可用空间。');
-      return false;
-    }
-  }
   function applyState(saved) {
     if (Array.isArray(saved.tracks)) {
       // Older timestamp imports only stored the length up to the next chapter.
@@ -35,16 +28,8 @@
     if (Number.isFinite(saved.previousVolume)) previousVolume = Math.max(0, Math.min(1, saved.previousVolume));
   }
 
-  function restore() {
-    try {
-      const saved = JSON.parse(localStorage.getItem(stateKey) || 'null');
-      if (saved) applyState(saved);
-    } catch {
-      toast('无法读取上次保存的资料库。');
-    }
-  }
   const originalStart = start;
-  start = function () { const track = song(); if (track?.kind === '本地' && track.url) audio.src = fileURL(track.url); const result = originalStart(); persist(); return result; };
+  start = function () { const track = song(); if (track?.kind === '本地' && track.url) audio.src = fileURL(track.url); const result = originalStart(); checkpoint(); return result; };
   const originalPause = pause;
   pause = function () {
     if (biliAudio) biliAudio.pause();
@@ -56,7 +41,7 @@
     stopBili();
     if (queue && tracks[id].kind === 'B 站') queue = queue.filter(i => tracks[i].kind === 'B 站');
     originalSelect(id, queue, auto);
-    persist();
+    checkpoint();
   };
   let dragging = false;
   // Preview a pointer drag locally. Only the final position should cost a range request.
@@ -79,13 +64,13 @@
   seek = function (seconds) {
     if (biliAudio) biliAudio.seek(seconds, null, session);
     else originalSeek(seconds);
-    persist();
+    checkpoint();
   };
   const originalVol = vol;
   vol = function (value) {
     originalVol(value);
     biliAudio?.setAudio(value === 0, value);
-    persist();
+    checkpoint();
   };
   const lyricLimit = 512 * 1024;
   const lyricKey = text => text.normalize('NFKC').toLowerCase().replace(/\s/g, '');
@@ -386,6 +371,119 @@
     toast('已从资料库删除「' + track.title + '」');
   }
 
+  const originalImporter = importer;
+  importer = function (local, keep) {
+    originalImporter(local, keep);
+    if (!local) return;
+    const area = $('sheet').querySelector('.fileArea');
+    area.insertAdjacentHTML('afterend', '<button class="pill" data-a="folder">选择文件夹</button>');
+    $('sheet').querySelector('.notice span').textContent = '可以直接拖入音频或文件夹。歌曲按原路径播放，移动文件后需重新导入。';
+  };
+
+  let scanning = false;
+  let scanned = [];
+  let plan;
+  function beginScan(retry) {
+    if (scanning) return false;
+    if (store.locked) {
+      toast('资料库只读，请先恢复上一版。');
+      return false;
+    }
+    if (!retry) scanned = [];
+    scanning = true;
+    sheet('查找本地音乐', '<p id="scanName" class="trunc">正在查找音频文件…</p>' +
+      '<progress id="scanProgress" style="width:100%"></progress>',
+      '<button class="pill" data-a="close">取消</button>', true);
+    return true;
+  }
+
+  const originalClose = closeSheet;
+  closeSheet = function () {
+    if (scanning && $('scanProgress')) window.museWindows.cancelScan();
+    scanned = [];
+    plan = null;
+    originalClose();
+  };
+
+  window.museWindows.onProgress(({ count, total, name }) => {
+    const bar = $('scanProgress');
+    if (!bar) return;
+    bar.max = total;
+    bar.value = count;
+    $('scanName').textContent = count + ' / ' + total + ' · ' + name;
+  });
+
+  function previewFiles() {
+    draft = plan.candidates.map((file, index) => ({ ...file, artist: '本地音乐', kind: '本地',
+      d: 0, c: (index + 3) % 6, hint: '#' + (index + 1) }));
+    scanned = [];
+    plan = null;
+    demoKind = 'files';
+    pending = '本地精选';
+    preview();
+    $('sheet').querySelector('.hint').textContent = '按原路径播放，移动文件后需重新导入。';
+  }
+
+  function relinkFiles() {
+    const next = snapshot();
+    next.tracks = tracks.slice();
+    const selected = all('input[data-relink]:checked');
+    if (!selected.length) return toast('请选择要更新路径的曲目。');
+    for (const row of selected) {
+      const { original, file } = plan.replacements[Number(row.dataset.relink)];
+      if (tracks[original.id] !== original) return toast('歌曲已更改，请重新扫描。');
+      next.tracks[original.id] = { ...original, url: file.url };
+    }
+    if (!persist(next)) return;
+    applyState(next);
+    showScanResults(plan.failures);
+    toast('已更新 ' + selected.length + ' 首歌曲的路径');
+  }
+
+  function showScanResults(failures) {
+    plan = planAudioImport(tracks, scanned);
+    plan.failures = failures;
+    const { candidates, duplicates, replacements } = plan;
+    const repeated = duplicates + replacements.length;
+    if (!failures.length && candidates.length && !repeated) return previewFiles();
+    const summary = '可导入 ' + candidates.length + ' 首，重复 ' + repeated + ' 首，失败 ' + failures.length + ' 项。';
+    const moves = replacements.map(({ original, file }, i) =>
+      '<label class="row gap"><input type="checkbox" data-relink="' + i + '">' +
+      '<span style="overflow-wrap:anywhere">' + esc(original.title) + ' → ' + esc(decodeURI(file.url)) + '</span></label>').join('');
+    const relink = moves ? '<p>以下歌曲内容相同。若原文件已移动，可勾选新路径。</p>' + moves +
+      '<button class="pill" data-a="relinkFiles">更新所选路径</button>' : '';
+    const names = failures.map(name => '<p class="trunc">' + esc(name) + '</p>').join('');
+    const retry = failures.length ? '<button class="pill" data-a="retryFiles">重试失败项</button>' : '';
+    const proceed = candidates.length ? '<button class="round primary" data-a="previewFiles">预览曲目</button>' : '';
+    sheet('扫描结果', notice(summary) + names + relink, retry + proceed, true);
+  }
+
+  function completeScan(result) {
+    scanning = false;
+    if (!$('scanProgress')) return;
+    if (!result) return closeSheet();
+    scanned = scanned.concat(result.files);
+    showScanResults(result.failures);
+  }
+
+  async function scanFiles(source) {
+    if (!beginScan(source === 'retry')) return;
+    try { completeScan(await window.museWindows.scanAudio(source)); }
+    catch {
+      completeScan(null);
+      toast('读取文件失败，请重试。');
+    }
+  }
+
+  window.museWindows.onDrop((phase, result) => {
+    if (phase === 'start') {
+      if ($('overlay').classList.contains('open') && !$('sheet').querySelector('.fileArea')) return false;
+      return beginScan(false);
+    }
+    completeScan(result);
+    if (phase === 'error') toast('读取文件失败，请重试。');
+  });
+
   const originalAct = act;
   act = function (key) {
     const [command, value] = key.split(':');
@@ -413,15 +511,21 @@
       return;
     }
     if (key.startsWith('deleteTrack:')) return deleteTrack(Number(key.split(':')[1]));
-    if (key === 'browse') {
-      window.museWindows.pickAudioFiles().then(paths => {
-        if (!paths.length) return;
-        draft = paths.map((filePath, index) => { const name = filePath.split(String.fromCharCode(92)).pop().split('/').pop(); return { path: filePath, title: name.replace(/\.[^.]+$/, ''), artist: '本地音乐', kind: '本地', d: 0, c: (index + 3) % 6, hint: '#' + (index + 1) }; });
-        demoKind = 'files'; pending = '本地精选'; preview();
-      });
-      return;
-    }
-    const result = originalAct(key); persist(); return result;
+    if (key === 'browse') return scanFiles('files');
+    if (key === 'folder') return scanFiles('folder');
+    if (key === 'retryFiles') return scanFiles('retry');
+    if (key === 'relinkFiles') return relinkFiles();
+    if (key === 'previewFiles') return previewFiles();
+    const edit = ['heart', 'create', 'put', 'pickOne', 'remove'].includes(command);
+    if (edit && store.locked) return toast('资料库只读，请先恢复上一版。');
+    const before = edit ? structuredClone(snapshot()) : null;
+    const result = originalAct(key);
+    if (edit && !persist(snapshot())) {
+      applyState(before);
+      if (page.startsWith('mix:') && !mixes[mixNo()]) go('home');
+      else render();
+    } else if (['later', 'shuffle', 'repeat', 'toggle'].includes(command)) checkpoint();
+    return result;
   };
   function exportArchive() {
     const uuid = () => crypto.randomUUID();
@@ -434,24 +538,20 @@
       })
     })) };
   }
-  function importArchive(archive) {
-    if (!archive || archive.format !== 'Muse' || !Array.isArray(archive.playlists)) return false;
-    let added = 0;
-    for (const list of archive.playlists) {
-      const idsForList = [];
-      for (const item of Array.isArray(list.tracks) ? list.tracks : []) {
-        const video = item.source?.video;
-        const url = video?._0 || video?.url || video?.link;
-        if (!url) continue;
-        const id = tracks.length;
-        const lyrics = validLyrics(item.lyrics) ? item.lyrics : undefined;
-        tracks.push({ id, title: item.title || 'B 站视频', artist: item.artist || 'B 站', album: item.album || list.name, kind: 'B 站', c: 0, d: 0, url, lyrics, start: Number(video.start || 0), end: video.end == null ? null : Number(video.end) });
-        ids.push(id); order.push(id); idsForList.push(id); if (item.liked) favorites.add(id); added += 1;
+  async function importArchive() {
+    try {
+      const archive = await window.museWindows.importBackup();
+      if (!archive) return;
+      const { next, added, duplicates, skipped } = mergeVideoArchive(snapshot(), archive, validLyrics);
+      if (added) {
+        if (!persist(next)) return;
+        applyState(next);
+        render();
       }
-      if (idsForList.length) mixes.push({ name: list.name || '导入歌单', tag: '导入资料库', c: 0, ids: idsForList });
+      toast('新增 ' + added + ' 首，重复 ' + duplicates + ' 首，跳过本地曲目 ' + skipped + ' 首。');
+    } catch {
+      toast('备份格式或曲目无效，请检查文件。');
     }
-    if (!added) return false;
-    persist(); render(); return true;
   }
   const modeKey = 'muse-bili-source';
   const qualityKey = 'muse-bili-quality';
@@ -466,9 +566,30 @@
       '<select class="field" id="qualityMode"><option value="best">最高可用音质</option>' +
       '<option value="standard">标准音质</option><option value="saving">省流音质</option></select>' +
       notice('下次加载时生效。优先纯音频在开播前无法加载音轨时会转为视频。仅纯音频可避免视频流量。') +
+      '<label class="label" for="sleepTimer">睡眠定时</label>' +
+      '<select class="field" id="sleepTimer"><option value="off">关闭</option>' +
+      '<option value="15">15 分钟</option><option value="30">30 分钟</option>' +
+      '<option value="60">60 分钟</option><option value="end">本曲结束后停止</option></select>' +
       item('matchLrc', 'lyric', '批量匹配 LRC 歌词') +
       '<div class="row gap"><button class="pill" id="windowsExport">导出资料库</button>' +
-      '<button class="pill" id="windowsImport">导入 Muse 备份</button></div>');
+      '<button class="pill" id="windowsImport">导入 Muse 备份</button></div>' +
+      '<button class="pill" id="restorePrevious">恢复上一版资料库</button>');
+    if (sleepDeadline) {
+      const label = new Date(sleepDeadline).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      $('sleepTimer').add(new Option('将在 ' + label + ' 停止', 'active'), 0);
+      $('sleepTimer').value = 'active';
+    } else $('sleepTimer').value = sleepAtEnd ? 'end' : 'off';
+    $('sleepTimer').onchange = event => {
+      setSleepTimer(event.target.value);
+      about();
+    };
+    $('restorePrevious').onclick = () => {
+      if (!confirm('恢复上一版资料库并重新加载播放器？')) return;
+      if (store.recover()) {
+        recovering = true;
+        location.reload();
+      } else toast('没有可恢复的上一版，或可用空间不足。');
+    };
     $('sourceMode').value = mode();
     $('qualityMode').value = quality();
     $('qualityMode').disabled = mode() === 'video';
@@ -478,9 +599,44 @@
     };
     $('qualityMode').onchange = event => localStorage.setItem(qualityKey, event.target.value);
     $('windowsExport').onclick = async () => toast(await window.museWindows.exportBackup(exportArchive()) ? '资料库已导出' : '导出已取消');
-    $('windowsImport').onclick = async () => toast(importArchive(await window.museWindows.importBackup()) ? '资料库已导入' : '备份格式无效或没有可导入的 B 站曲目');
+    $('windowsImport').onclick = importArchive;
   };
   window.museWindows.onCommand(command => act(command));
+
+  let recovering = false;
+  let sleepDeadline = 0;
+  let sleepAtEnd = false;
+  let sleepTimeout;
+  function setSleepTimer(choice) {
+    clearTimeout(sleepTimeout);
+    sleepDeadline = 0;
+    sleepAtEnd = choice === 'end';
+    if (!['15', '30', '60'].includes(choice)) return;
+    const delay = Number(choice) * 60000;
+    sleepDeadline = Date.now() + delay;
+    sleepTimeout = setTimeout(stopForSleep, delay);
+  }
+
+  function stopForSleep() {
+    setSleepTimer('off');
+    if (song()?.kind === 'B 站') {
+      stopBili();
+      running = false;
+      dock();
+    } else {
+      pause();
+      if (song()?.d && pos >= song().d) pos = 0;
+    }
+    checkpoint();
+    if ($('sleepTimer')) about();
+    toast('睡眠定时已结束');
+  }
+
+  const originalSkip = skip;
+  skip = function (direction, ended = false) {
+    if (ended && sleepAtEnd) return stopForSleep();
+    originalSkip(direction, ended);
+  };
 
   let session = 0;
   function stopBili() {
@@ -507,8 +663,10 @@
     if (typeof message === 'string') {
       try { message = JSON.parse(message); } catch { return; }
     }
+    if (sleepAtEnd && message?.event === 'ended') return stopForSleep();
     const seconds = Number(message?.currentTime ?? message?.data?.currentTime);
     if (!Number.isFinite(seconds) || !song()) return;
+    if (sleepAtEnd && song().end && seconds >= song().end) return stopForSleep();
     pos = Math.max(0, seconds - Number(song().start || 0));
     song().d = Math.max(song().d || 0, pos);
     progressUpdate();
@@ -538,14 +696,15 @@
         running = event.event === 'playing';
         dragging = false;
         dock();
-        persist();
+        checkpoint();
         break;
       case 'ended':
         running = false;
         pos = 0;
         dock();
+        if (sleepAtEnd) return stopForSleep();
         if (repeat || shuffled || order.indexOf(current) + 1 < order.length) skip(1, true);
-        else persist();
+        else checkpoint();
         break;
       case 'error': unavailable(options); break;
     }
@@ -583,7 +742,34 @@
       biliAudio = createBiliAudio(options, window.museWindows.readAudio, event => onAudio(event, options));
     } catch { unavailable(options); }
   };
-  const originalSave = save;
-  save = function () { draft.forEach(track => { if (track.path) { track.url = fileURL(track.path); delete track.path; } }); const result = originalSave(); persist(); return result; };
-  restore(); setInterval(persist, 3000); window.addEventListener('beforeunload', () => persist()); render();
+  save = function () {
+    const name = $('mixName').value.trim() || pending;
+    const next = snapshot();
+    next.tracks = tracks.slice();
+    const selected = [];
+    for (const [index, row] of all('.checkRow').entries()) {
+      if (!row.querySelector('.choice').checked) continue;
+      const track = draft[index];
+      const id = next.tracks.length;
+      const title = row.querySelector('.nameField').value.trim() || track.title;
+      const artist = row.querySelector('.artistField').value.trim() || track.artist;
+      next.tracks.push({ ...track, title, artist, album: name, id });
+      selected.push(id);
+    }
+    if (!selected.length) return toast('请至少选择一首歌曲');
+    const tag = demoKind === 'files' ? '本地音乐' : demoKind === 'real' ? 'B 站链接' : '导入示例';
+    next.mixes = [...mixes, { name, c: next.tracks[selected[0]].c, tag, ids: selected }];
+    if (!persist(next)) return;
+    applyState(next);
+    draft = [];
+    closeSheet();
+    go('mix:' + (mixes.length - 1));
+    toast('已将 ' + selected.length + ' 首歌曲加入「' + name + '」');
+  };
+
+  const saved = store.restore();
+  if (saved) applyState(saved);
+  setInterval(() => { if (running && !recovering) checkpoint(); }, 3000);
+  window.addEventListener('beforeunload', () => { if (!recovering) checkpoint(); });
+  render();
 }());

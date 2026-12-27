@@ -21,6 +21,7 @@
     },
     "files": [
       "main.cjs",
+      "audio-import.cjs",
       "preload.cjs",
       "renderer/**"
     ],

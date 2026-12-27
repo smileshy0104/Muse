@@ -491,6 +491,7 @@ private struct BiliPlayer: PlatformWebView {
         let options: [String: Any] = [
             "session": progress.session.uuidString, "id": id, "page": value("p").flatMap(Int.init) ?? 1,
             "start": value("t").flatMap(Int.init) ?? 0, "end": chapterEnd as Any? ?? NSNull(),
+            "elapsed": progress.retryOffset,
             "quality": progress.quality.rawValue, "autoplay": value("autoplay") == "1",
             "muted": audio?.muted ?? false, "volume": audio?.volume ?? 1
         ]

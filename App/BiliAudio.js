@@ -12,7 +12,6 @@ function createBiliAudio(options, read, notify) {
   let busy = false;
   let finished = false;
   let ready = false;
-  let refreshed = false;
   let timer, stallTimer, lastSegment;
   function watchBuffering() {
     clearTimeout(stallTimer);
@@ -44,7 +43,17 @@ function createBiliAudio(options, read, notify) {
   }
 
   async function metadata(url) {
-    const result = JSON.parse(await read(url));
+    let response;
+    try {
+      response = await read(url);
+    } catch {
+      // One delayed retry for transport failure, never for a rejected API response.
+      if (disposed) throw Error('cancelled');
+      await new Promise(resolve => setTimeout(resolve, 800));
+      if (disposed) throw Error('cancelled');
+      response = await read(url);
+    }
+    const result = JSON.parse(response);
     if (disposed || result.code !== 0 || !result.data) throw Error('metadata');
     return result.data;
   }
@@ -73,7 +82,7 @@ function createBiliAudio(options, read, notify) {
       urls: [best.baseUrl ?? best.base_url, ...(best.backupUrl ?? best.backup_url ?? [])].filter(Boolean) };
   }
 
-  async function bytes(first, last) {
+  async function bytes(first, last, refreshed = false) {
     for (const url of stream.urls) {
       if (disposed) throw Error('cancelled');
       try {
@@ -86,12 +95,12 @@ function createBiliAudio(options, read, notify) {
       } catch { /* Try the next URL for this representation. */ }
     }
     if (refreshed || disposed) throw Error('unavailable');
-    refreshed = true;
+    // Allow a later segment to refresh independently on long recordings.
     const fresh = await resolve();
     if (fresh.id !== stream.id || fresh.index !== stream.index || fresh.last !== stream.last ||
         fresh.codec !== stream.codec) throw Error('changed');
     stream = fresh;
-    return bytes(first, last);
+    return bytes(first, last, true);
   }
 
   // ISO BMFF sidx v0/v1: map time to byte ranges without fetching earlier songs.
@@ -149,7 +158,14 @@ function createBiliAudio(options, read, notify) {
     // A malformed or discontinuous fragment must not cause a download loop.
     if (lastSegment === part) throw Error('no buffer progress');
     lastSegment = part;
-    const data = await bytes(part.first, part.last);
+    const token = session;
+    let data;
+    try {
+      data = await bytes(part.first, part.last);
+    } catch (error) {
+      if (token !== session || lastSegment !== part) return;
+      throw error;
+    }
     if (!disposed) await append(data);
   }
 

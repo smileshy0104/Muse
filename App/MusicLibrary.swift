@@ -75,6 +75,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let source: BiliSource
         let quality: BiliQuality
         let fallback: Bool
+        var retryOffset: Double = 0
         var usesAudio: Bool { source != .video && !fallback }
 
         init(source: BiliSource = .preferAudio, quality: BiliQuality = .best, fallback: Bool = false) {
@@ -378,7 +379,10 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func reloadVideo() {
-        if let video { selectVideo(video.id, continuingWith: currentVideoAudio, requestPlay: true) }
+        guard let video else { return }
+        let offset = videoProgress.state == .failed ? videoProgress.retryOffset : 0
+        selectVideo(video.id, continuingWith: currentVideoAudio, requestPlay: true)
+        videoProgress.retryOffset = offset
     }
 
     private var preferredSource: BiliSource {
@@ -393,7 +397,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard videoSession == session, videoProgress.usesAudio, let video else { return }
         // Never restart a paused or partially played track in the video player.
         guard videoProgress.source == .preferAudio, preferredSource != .audioOnly,
-              startedSession != session, videoProgress.state != .paused else {
+              startedSession != session, videoProgress.retryOffset == 0, videoProgress.state != .paused else {
+            if startedSession == session { videoProgress.retryOffset = videoProgress.elapsed }
             videoProgress.disconnect()
             videoProgress.update(elapsed: 0, duration: 0)
             videoProgress.state = .failed
@@ -419,6 +424,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
            current.id == next.id, current.page == next.page {
             // Reuse the document, but give each chapter its own event identity.
             videoProgress.session = UUID()
+            videoProgress.retryOffset = 0
             videoProgress.state = .loading
             videoProgress.update(elapsed: 0, duration: 0)
             startedSession = nil
@@ -470,7 +476,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard session == videoSession, startedSession == session else { return }
         startedSession = nil
         videoProgress.state = .ended
-        guard continuous, !playing, let nextVideo else { return }
+        guard !stopAfterTrack(), continuous, !playing, let nextVideo else { return }
         switchVideo(to: nextVideo.id, audio: audio ?? currentVideoAudio, manual: false)
     }
 
@@ -710,49 +716,48 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    @Published private(set) var importProgress: AudioImport.Progress?
+
     func importFiles(_ urls: [URL]) async -> UUID? {
-        guard !urls.isEmpty, !readOnly else { return nil }
-        let destination = folder
-        do {
-            let list = try await Task.detached(priority: .userInitiated) {
-                var copied: [URL] = []
-                do {
-                    for source in urls {
-                        let access = source.startAccessingSecurityScopedResource()
-                        defer { if access { source.stopAccessingSecurityScopedResource() } }
-                        let name = UUID().uuidString + "." + source.pathExtension
-                        let copy = destination.appending(path: name)
-                        try FileManager.default.copyItem(at: source, to: copy)
-                        copied.append(copy)
-                    }
-                    // Bound metadata readers and decoded artwork in flight. Completion
-                    // order must not change the file picker's playlist order.
-                    let tracks = await Self.readTracks(copies: copied, originals: urls)
-                    return Playlist(name: "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened), tracks: tracks)
-                } catch {
-                    for url in copied { try? FileManager.default.removeItem(at: url) }
-                    throw error
-                }
-            }.value
-            if add(list) { return list.id }
-            for track in list.tracks {
-                if let name = track.managedFilename { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
-            }
-        } catch { problem = "导入失败，原文件未改动。\n\(error.localizedDescription)" }
-        return nil
+        await importBatch(urls).playlistID
     }
 
-    private nonisolated static func readTracks(copies: [URL], originals: [URL]) async -> [Track] {
-        await withTaskGroup(of: (Int, Track).self) { group in
-            var result = [Track?](repeating: nil, count: copies.count)
-            for (i, url) in copies.enumerated() {
-                if i >= 3, let (index, track) = await group.next() { result[index] = track }
-                let fallback = originals[i].deletingPathExtension().lastPathComponent
-                group.addTask { (i, await localTrack(url, fallback: fallback)) }
-            }
-            for await (index, track) in group { result[index] = track }
-            return result.compactMap { $0 }
+    func importBatch(_ urls: [URL], roots: [URL]? = nil, appendingTo playlistID: UUID? = nil) async -> AudioImport.Result {
+        guard !urls.isEmpty, importProgress == nil else { return AudioImport.Result() }
+        guard !readOnly else {
+            problem = "资料库当前只读，请先恢复资料库。"
+            return AudioImport.Result()
         }
+        importProgress = AudioImport.Progress()
+        defer { importProgress = nil }
+        let existing = localSongs.compactMap(\.managedFilename).map { folder.appending(path: $0) }
+        let job = AudioImport(destination: folder, existing: existing, roots: roots ?? urls)
+        var batch = await job.run(urls, progress: { self.importProgress = $0 }) { copy, fallback in
+            await Self.localTrack(copy, fallback: fallback)
+        }
+        if !Task.isCancelled, !batch.tracks.isEmpty {
+            if let playlistID, let index = lists.firstIndex(where: { $0.id == playlistID }) {
+                var next = lists
+                next[index].tracks.append(contentsOf: batch.tracks)
+                do {
+                    try commit(next)
+                    batch.playlistID = playlistID
+                    return batch
+                } catch { problem = "无法更新歌单。\n\(error.localizedDescription)" }
+            } else {
+                let title = "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened)
+                let list = Playlist(name: title, tracks: batch.tracks)
+                if add(list) {
+                    batch.playlistID = list.id
+                    return batch
+                }
+            }
+        }
+        for file in batch.tracks.compactMap(\.managedFilename) {
+            try? FileManager.default.removeItem(at: folder.appending(path: file))
+        }
+        batch.tracks.removeAll()
+        return batch
     }
 
     private nonisolated static func localTrack(_ url: URL, fallback: String) async -> Track {
@@ -877,6 +882,34 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    enum SleepTimer: Equatable {
+        case deadline(Date)
+        case endOfTrack
+    }
+    @Published private(set) var sleepTimer: SleepTimer?
+    private var sleepTask: Task<Void, Never>?
+
+    func setSleepTimer(_ timer: SleepTimer?) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepTimer = timer
+        guard case let .deadline(end) = timer else { return }
+        sleepTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow))) }
+            catch { return }
+            guard let self, !Task.isCancelled, self.sleepTimer == timer else { return }
+            self.setSleepTimer(nil)
+            self.pause()
+            if self.video != nil { self.closeVideo() }
+        }
+    }
+
+    private func stopAfterTrack() -> Bool {
+        guard sleepTimer == .endOfTrack else { return false }
+        setSleepTimer(nil)
+        return true
+    }
+
     func pause() {
         checkpointTask?.cancel()
         player?.pause()
@@ -898,7 +931,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             guard let self, self.player === audio, self.playing else { return }
             self.playing = false
             guard flag else { self.playbackNotice = "音频播放中断，请检查文件。"; return }
-            if let next = self.queue.neighbor(forward: true, automatic: true) {
+            if !self.stopAfterTrack(), let next = self.queue.neighbor(forward: true, automatic: true) {
                 self.choose(next)
             } else {
                 audio.currentTime = 0
