@@ -24,7 +24,7 @@
 
 ## 下载安装
 
-[v1.0.0-rc.4 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.4) · 本版修复了 Mac 隐藏窗口后自动切歌停在 0:00 或静音的问题。
+[v1.0.0-rc.5 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.5) · 新增文件夹导入、睡眠定时、Mac 桌面歌词和 Windows 本地歌曲恢复。
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
@@ -32,9 +32,9 @@
 | Windows 10 / 11 · x64 预览版 | [安装版][setup] · [免安装版][portable] | 运行 Setup 安装，或直接打开 Portable |
 | iPhone · iOS 17+ | [从源码运行](#mac-与-iphone) | 在 Mac 上使用 Xcode 构建，真机体验待验证 |
 
-[mac]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.4/Muse-1.0.0-rc.4-macOS-arm64.dmg
-[setup]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.4/Muse-1.0.0-rc.4-Windows-x64-Setup.exe
-[portable]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.4/Muse-1.0.0-rc.4-Windows-x64-Portable.exe
+[mac]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.5/Muse-1.0.0-rc.5-macOS-arm64.dmg
+[setup]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.5/Muse-1.0.0-rc.5-Windows-x64-Setup.exe
+[portable]: https://github.com/smileshy0104/Muse/releases/download/v1.0.0-rc.5/Muse-1.0.0-rc.5-Windows-x64-Portable.exe
 
 **升级前**请先[导出资料库](#备份与恢复)，单独保存原音频，再退出旧版。Mac 上按 `⌘Q` 可完全退出。
 
@@ -90,7 +90,7 @@ P2 微醺星期五 - 橘子电台
 | 平台 | 导入入口 | 文件保存在何处 |
 | --- | --- | --- |
 | Mac | 「＋ → 复制本地音频到资料库」 | Muse 保存副本，并尝试读取歌名、歌手、专辑和封面 |
-| Windows | 「导入音乐 → 本地文件 → 选择本地音频」 | Muse 按原路径播放，移动原文件后需重新导入 |
+| Windows | 「导入音乐 → 本地文件 → 选择本地音频」 | Muse 按原路径播放，移动文件后可在歌曲菜单中重新关联 |
 
 ## 播放与省流
 
@@ -146,7 +146,7 @@ Muse 优先显示本地歌词。缺少本地歌词时，打开 B 站歌词面板
 | 平台 | 导出 | 恢复 |
 | --- | --- | --- |
 | Mac / iPhone | 「＋ → 备份与迁移 → 导出资料库备份」 | 在「备份与迁移」中选择备份，预览后点「确认合并」 |
-| Windows | 「关于与设置 → 播放与资料库 → 导出资料库」 | 同一页面点「导入 Muse 备份」，rc.4 仅导入 B 站曲目，rc.5 源码版支持恢复本地歌曲信息 |
+| Windows | 「关于与设置 → 播放与资料库 → 导出资料库」 | 同一页面点「导入 Muse 备份」，恢复 B 站曲目和本地歌曲信息，再关联原音频 |
 
 **Mac 误删歌曲后**，请在下一次编辑、收藏或导入前打开「＋ → 备份与迁移 → 预览上一版资料库」。自动备份只保留上一版清单。恢复后若显示「待关联音频」，打开「歌曲信息 → 关联本地音频」并选择原文件。
 
@@ -209,9 +209,7 @@ Muse 只能读取独立字幕。直接压在画面上的文字无法提取，有
 
 如需[反馈问题](https://github.com/smileshy0104/Muse/issues)，请提供系统版本、Muse 版本、复现步骤和实际结果。请勿附上个人资料库备份。
 
-## 从源码运行
-
-**源码版 1.0.0-rc.5**
+## 1.0.0-rc.5 新功能
 
 - **共享歌单**。Mac 和 iPhone 点「＋ → 新建歌单」，在歌曲菜单中选择「添加到歌单」，也可以通过歌单的「… → 批量管理歌曲」一次勾选多首。共享歌曲沿用同一份音频、歌词和收藏。从歌单移除共享歌曲只会解除关联，从资料库删除会移除所有歌单中的这首歌。
 - **查找音乐**。Mac 和 iPhone 支持拼音全拼和首字母搜索。资料库新增「最常播放」「待关联音频」和「缺少本地歌词」。在设置中可以关闭或清空播放记录和统计。
@@ -219,10 +217,11 @@ Muse 只能读取独立字幕。直接压在画面上的文字无法提取，有
 - **Mac 桌面歌词**。从菜单栏音符图标开启，在设置中调整字号。歌词来自已关联的 LRC，空白时段显示歌名。
 - **资料库恢复**。主清单损坏且缺少上一版时，可选择外部 JSON 备份，或保留损坏清单并新建资料库。Windows 导入备份后，可从歌曲菜单关联音频，也可扫描文件夹后核对同名曲目并批量关联。
 - **检查更新**。Mac 和 Windows 的设置中可手动检查，或开启启动时自动检查。发现新版后可前往 GitHub 下载。
-
 - **批量导入**。Mac 和 Windows 可以把音频或文件夹拖进窗口。Mac 和 iPhone 也可点「＋ → 导入文件夹」，Windows 可点「导入音乐 → 本地文件 → 选择文件夹」。Muse 会扫描子文件夹并跳过重复文件。扫描时可取消，部分文件失败时可点「重试失败项」。
 - **睡眠定时**。Mac 和 iPhone 点工具栏的月亮，Windows 打开「关于与设置 → 睡眠定时」。可选 15、30、60 分钟或本曲结束后停止。
 - **Windows 资料库恢复**。误删歌曲后，在下一次编辑前点「关于与设置 → 恢复上一版资料库」。移动音频后，重新扫描新文件夹，在扫描结果中勾选匹配的歌曲并点「更新所选路径」。旧版导入的歌曲仅按文件路径识别。
+
+## 从源码运行
 
 ### Mac 与 iPhone
 
