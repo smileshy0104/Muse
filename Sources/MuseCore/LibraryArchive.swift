@@ -122,7 +122,7 @@ struct LibraryArchive {
                           canonical.absoluteString == url.absoluteString, start == offset else { throw Failure.invalid }
                 }
                 if let lyrics = song.lyrics {
-                    guard song.link == nil, (1...5000).contains(lyrics.lines.count) else { throw Failure.invalid }
+                    guard (1...5000).contains(lyrics.lines.count) else { throw Failure.invalid }
                     var previous = -1, bytes = 0
                     for line in lyrics.lines {
                         bytes += line.text.utf8.count

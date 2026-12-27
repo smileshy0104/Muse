@@ -28,7 +28,7 @@ ditto "$app" "$stage/image/Muse.app"
 cp Docs/QuickStart.txt Docs/Privacy.txt "$stage/image/"
 ln -s /Applications "$stage/image/Applications"
 # Package the app and two public guides only. Refuse unexpected files in the bundle.
-if find "$stage/image/Muse.app" -type f ! -name Muse ! -name Info.plist ! -name CodeResources ! -name Muse.icns ! -name PrivacyInfo.xcprivacy ! -name mark.png ! -name 'print[0-6].jpg' -print | grep -q .; then
+if find "$stage/image/Muse.app" -type f ! -name Muse ! -name Info.plist ! -name CodeResources ! -name Muse.icns ! -name PrivacyInfo.xcprivacy ! -name BiliAudio.js ! -name mark.png ! -name 'print[0-6].jpg' -print | grep -q .; then
   echo '应用包中存在未列入发布清单的文件。' >&2; exit 1
 fi
 hdiutil create -quiet -volname "Muse $version-$channel" -srcfolder "$stage/image" -fs HFS+ -format UDZO "$stage/$name.dmg"
@@ -38,6 +38,7 @@ attached=1
 codesign --verify --strict --verbose=2 "$mount/Muse.app"
 cmp "$info" "$mount/Muse.app/Contents/Info.plist"
 cmp App/PrivacyInfo.xcprivacy "$mount/Muse.app/Contents/Resources/PrivacyInfo.xcprivacy"
+cmp App/BiliAudio.js "$mount/Muse.app/Contents/Resources/BiliAudio.js"
 cmp Docs/QuickStart.txt "$mount/QuickStart.txt"
 cmp Docs/Privacy.txt "$mount/Privacy.txt"
 [[ $(readlink "$mount/Applications") == /Applications ]]

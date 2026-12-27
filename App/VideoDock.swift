@@ -9,6 +9,7 @@ struct VideoDock: View {
     @MuseState private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var showingQueue = false
+    @MuseState private var showingLyrics = false
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoContinuous") private var continuous = true
 
@@ -17,11 +18,12 @@ struct VideoDock: View {
         let rows = library.videoRows
         let index = rows.firstIndex { $0.id == track.id } ?? 0
         let landscapePhone = phoneLayout && width >= 520
-        let stacked = !landscapePhone && (width < 620 || expanded)
+        let stacked = !progress.usesAudio && !landscapePhone && (width < 620 || expanded)
         let limit: CGFloat = phoneLayout ? (landscapePhone ? 180 : 288) : (stacked ? 448 : 256)
-        let playerWidth = max(1, min(width - 44, limit))
+        let playerWidth: CGFloat = progress.usesAudio ? (phoneLayout ? 0 : 86) : max(1, min(width - 44, limit))
         let artist = track.artist == "B 站" || track.artist.isEmpty ? nil : track.artist
-        let details = [artist, "B 站", track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
+        let source = progress.usesAudio ? "B 站 · 纯音频" : (progress.fallback ? "B 站 · 已回退视频" : "B 站")
+        let details = [source, artist, track.positionLabel, "\(index + 1) / \(rows.count)"].compactMap { $0 }
         let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 18))
         layout {
             EmbeddedVideo(track: track, progress: progress, audio: library.initialVideoAudio, requestPlay: library.videoPlayRequested,
@@ -31,18 +33,23 @@ struct VideoDock: View {
                 if let current = library.video { library.videoStarted(current, session: progress.session) }
             }, ended: { audio in
                 library.videoEnded(session: progress.session, continuous: autoplay && continuous, audio: audio)
-            }, retry: library.reloadVideo)
-                .id(ObjectIdentifier(progress)).frame(width: playerWidth, height: playerWidth * 9 / 16)
+            }, retry: library.reloadVideo, audioUnavailable: { library.audioUnavailable(session: progress.session) })
+                .id(ObjectIdentifier(progress)).frame(width: playerWidth, height: progress.usesAudio ? playerWidth : playerWidth * 9 / 16)
+                .overlay {
+                    if progress.usesAudio && !phoneLayout {
+                        PlaylistArt(data: library.art(for: track), size: playerWidth, seed: track.id)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(track.title).font(.headline).lineLimit(1)
-                        Text(details.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        SourceDetails(progress: progress, details: details.joined(separator: " · "))
                     }
                     Spacer(minLength: 0)
-                    key("xmark.circle.fill", "关闭视频", library.closeVideo)
+                    key(track.lyrics == nil ? "quote.bubble" : "quote.bubble.fill", "同步歌词") { showingLyrics = true }
+                    key("xmark.circle.fill", "关闭播放", library.closeVideo)
                 }
                 VideoSeekBar(progress: progress)
                 HStack(spacing: 1) {
@@ -52,9 +59,12 @@ struct VideoDock: View {
                     key("list.bullet", "视频队列") { showingQueue = true }
                     modeMenu(compact: width < 750)
                     Spacer(minLength: 0)
+                    if progress.usesAudio && width >= 680 && !phoneLayout {
+                        VideoVolume(progress: progress, immersive: false)
+                    }
                     key(track.liked ? "heart.fill" : "heart", track.liked ? "取消喜欢" : "喜欢") { library.favorite(track) }
                         .foregroundStyle(track.liked ? Color.muse : .primary)
-                    if width >= 620 && !phoneLayout {
+                    if !progress.usesAudio && width >= 620 && !phoneLayout {
                         key(expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", expanded ? "缩小" : "放大") { expanded.toggle() }
                     }
                 }
@@ -84,6 +94,7 @@ struct VideoDock: View {
                 Color.clear.onChange(of: proxy.size.width, initial: true) { _, value in width = value }
             }
         }
+        .sheet(isPresented: $showingLyrics) { VideoLyrics(library: library) }
         .sheet(isPresented: $showingQueue) {
             NavigationStack {
                 List(rows) { item in
@@ -101,7 +112,7 @@ struct VideoDock: View {
                 }.navigationTitle("视频队列 · " + (autoplay && continuous ? library.videoMode.title : "手动切换"))
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("重新加载当前视频") { showingQueue = false; library.reloadVideo() }
+                            Button("重新加载当前曲目") { showingQueue = false; library.reloadVideo() }
                         }
                         ToolbarItem(placement: .confirmationAction) { Button("完成") { showingQueue = false } }
                     }
@@ -153,6 +164,209 @@ struct VideoDock: View {
     }
 }
 
+private struct VideoLyrics: View {
+    @ObservedObject var library: MusicLibrary
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var info: Track?
+    @MuseState private var palette = CoverPalette.fallback
+
+    var body: some View {
+        if let track = library.video {
+            let progress = library.videoProgress
+            VStack(spacing: 16) {
+                HStack(spacing: 12) {
+                    PlaylistArt(data: library.art(for: track), size: 50, seed: track.id)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(track.title).font(.headline)
+                        Text(track.artist).foregroundStyle(.secondary)
+                    }.lineLimit(1)
+                    Spacer()
+                    Button { info = track } label: { Image(systemName: "info.circle") }
+                        .accessibilityLabel("歌曲信息与歌词导入").help("歌曲信息与歌词导入")
+                    Button("完成") { dismiss() }
+                }
+                if let lyrics = track.lyrics {
+                    VideoLyricLines(library: library, progress: progress, trackID: track.id, lyrics: lyrics)
+                        .id(track.id)
+                } else {
+                    CaptionPanel(library: library, track: track, progress: progress) { info = track }
+                        .id(track.id)
+                        .id(track.link)
+                }
+                VideoSeekBar(progress: progress, immersive: true)
+                HStack(spacing: 32) {
+                    Button { library.stepVideo(forward: false) } label: { Image(systemName: "backward.fill") }
+                        .disabled(track.id == library.videoRows.first?.id).accessibilityLabel("上一首")
+                    VideoPlayButton(progress: progress, retry: library.reloadVideo)
+                    Button { library.stepVideo(forward: true) } label: { Image(systemName: "forward.fill") }
+                        .disabled(track.id == library.videoRows.last?.id).accessibilityLabel("下一首")
+                }.font(.title2)
+            }
+            .buttonStyle(.plain).padding(22)
+            .foregroundStyle(.white).tint(.white).environment(\.colorScheme, .dark)
+            .background { AmbientBackground(palette: palette, playing: false) }
+            .task(id: track.id) {
+                let colors = await CoverPalette.load(data: library.art(for: track), id: track.id)
+                if !Task.isCancelled { palette = colors }
+            }
+            .sheet(item: $info) { song in SongInfo(library: library, trackID: song.id) }
+            #if os(macOS)
+            .frame(width: 480, height: 540)
+            #endif
+        }
+    }
+}
+
+private struct CaptionPanel: View {
+    let library: MusicLibrary
+    let track: Track
+    let progress: MusicLibrary.VideoProgress
+    let showInfo: () -> Void
+    @MuseState private var subtitle: VideoCaptions?
+    @MuseState private var failure: VideoCaptions.Failure?
+    @MuseState private var retry = 0
+    @MuseState private var login = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let subtitle {
+                VideoLyricLines(library: library, progress: progress, trackID: track.id,
+                                lyrics: subtitle.lyrics, heading: "B 站字幕 · " + subtitle.label)
+            } else {
+                Spacer()
+                if let failure {
+                    Text(failure.localizedDescription).font(.headline).multilineTextAlignment(.center)
+                    if failure == .login {
+                        Button("登录 B 站查看字幕") { login = true }.buttonStyle(.borderedProminent).tint(.muse)
+                    }
+                    if failure == .unavailable || failure == .login {
+                        Button("重新获取") { retry += 1 }.buttonStyle(.bordered)
+                    }
+                    if let match = library.matchingLyrics(for: track) {
+                        Button("使用资料库匹配的歌词") {
+                            do { try library.setLyrics(match, for: track.id) }
+                            catch { library.problem = error.localizedDescription }
+                        }.buttonStyle(.bordered)
+                    }
+                    Button("歌曲信息与歌词导入", action: showInfo).buttonStyle(.bordered)
+                } else { ProgressView("正在获取 B 站字幕") }
+                Spacer()
+            }
+        }
+        .task(id: retry) {
+            failure = nil
+            do {
+                let cookies = await CaptionLogin.store.httpCookieStore.allCookies().filter {
+                    [".bilibili.com", "api.bilibili.com"].contains($0.domain) && $0.path == "/"
+                }
+                try Task.checkCancellation()
+                let result = try await VideoClient().captions(for: track, cookies: cookies)
+                if !Task.isCancelled { subtitle = result }
+            } catch {
+                if !Task.isCancelled { failure = error as? VideoCaptions.Failure ?? .unavailable }
+            }
+        }
+        .sheet(isPresented: $login, onDismiss: { retry += 1 }) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("B 站字幕登录").font(.headline)
+                    Spacer()
+                    Button("完成并重试") { login = false }
+                }.padding()
+                CaptionLogin()
+                Text("请在 B 站官方页面登录。退出 Muse 后会清除本次登录。")
+                    .font(.caption).foregroundStyle(.secondary).padding(12)
+            }
+            #if os(macOS)
+            .frame(width: 850, height: 570)
+            #endif
+        }
+    }
+}
+
+/// Isolated from both the media player and the system browser. No script bridge.
+private struct CaptionLogin: PlatformWebView {
+    @MainActor static let store = WKWebsiteDataStore.nonPersistent()
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard action.targetFrame?.isMainFrame != false else { decisionHandler(.allow); return }
+            let url = action.request.url
+            decisionHandler(url?.scheme == "https" && url?.host == "passport.bilibili.com" ? .allow : .cancel)
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    private func makeLogin(_ context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = Self.store
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        #if os(iOS)
+        let path = "/h5-app/passport/login"
+        #else
+        let path = "/login"
+        #endif
+        view.load(URLRequest(url: URL(string: "https://passport.bilibili.com" + path)!))
+        return view
+    }
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeLogin(context) }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeLogin(context) }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    #endif
+}
+
+private struct VideoLyricLines: View {
+    let library: MusicLibrary
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+    let trackID: UUID
+    let lyrics: Lyrics
+    var heading = "同步歌词"
+
+    var body: some View {
+        LyricLines(lyrics: lyrics, elapsed: progress.elapsed, duration: progress.duration, heading: heading) { line in
+            library.seekToLyric(line, trackID: trackID)
+        }
+    }
+}
+
+private struct SourceDetails: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+    let details: String
+
+    var body: some View {
+        Text(progress.usesAudio && progress.state == .failed ? "纯音频不可用，点击重试或在设置中切换播放来源" : details)
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+    }
+}
+
+struct VideoVolume: View {
+    @ObservedObject var progress: MusicLibrary.VideoProgress
+
+    var immersive = true
+
+    var body: some View {
+        let audio = progress.audio
+        HStack(spacing: 5) {
+            Button {
+                let volume = audio.volume > 0 ? audio.volume : 0.5
+                if let value = MusicLibrary.VideoAudio(muted: !audio.startsMuted, volume: volume) {
+                    progress.setAudio?(value)
+                }
+            } label: {
+                Image(systemName: audio.startsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .frame(width: 28, height: 38).contentShape(Rectangle())
+            }.accessibilityLabel(audio.startsMuted ? "取消静音" : "静音")
+            Slider(value: Binding(get: { audio.startsMuted ? 0 : audio.volume }, set: { volume in
+                if let value = MusicLibrary.VideoAudio(muted: false, volume: volume) {
+                    progress.setAudio?(value)
+                }
+            }), in: 0...1).frame(width: 102).controlSize(.small).tint(immersive ? .white : .muse).accessibilityLabel("B 站音量")
+        }.disabled(progress.duration == 0)
+    }
+}
 struct VideoPlayButton: View {
     @ObservedObject var progress: MusicLibrary.VideoProgress
     let retry: () -> Void
@@ -186,6 +400,7 @@ struct VideoPlayButton: View {
                 }
             }
             .task(id: progress.state) {
+                guard !progress.usesAudio else { return }
                 guard progress.state == .loading || progress.state == .buffering else { return }
                 let session = progress.session
                 do { try await Task.sleep(for: .seconds(18)) } catch { return }
@@ -207,6 +422,7 @@ private struct EmbeddedVideo: View {
     @MuseState private var url: URL?
     @MuseState private var failed = false
     let retry: () -> Void
+    let audioUnavailable: () -> Void
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoDanmaku") private var danmaku = false
 
@@ -224,13 +440,15 @@ private struct EmbeddedVideo: View {
                     Button("重新加载", action: retry).buttonStyle(.borderedProminent)
                 }
             } else if let url {
-                OfficialPlayer(url: url, chapterEnd: chapterEnd, progress: progress, audio: audio,
+                BiliPlayer(url: url, chapterEnd: chapterEnd, progress: progress, audio: audio,
                                requestPlay: requestPlay || (autoplay && audio != nil),
                                audioChanged: audioChanged, failed: $failed,
                                started: started, ended: ended)
             } else { ProgressView().tint(.white).accessibilityLabel("正在准备播放") }
         }.onChange(of: failed) { _, failed in
-            if failed {
+            if failed && progress.usesAudio {
+                audioUnavailable()
+            } else if failed {
                 progress.state = .failed
                 progress.disconnect()
                 progress.update(elapsed: 0, duration: 0)
@@ -252,9 +470,8 @@ private typealias PlatformWebView = NSViewRepresentable
 private typealias PlatformWebView = UIViewRepresentable
 #endif
 
-/// Observe native media events in an isolated world. The visible official player
-/// still owns playback; no stream URL, cookies or page content cross the bridge.
-private struct OfficialPlayer: PlatformWebView {
+/// Only the bundled audio document gets access to the range request bridge.
+private struct BiliPlayer: PlatformWebView {
     let url: URL
     let chapterEnd: Int?
     let progress: MusicLibrary.VideoProgress
@@ -264,6 +481,38 @@ private struct OfficialPlayer: PlatformWebView {
     @Binding var failed: Bool
     let started: () -> Void
     let ended: (MusicLibrary.VideoAudio) -> Void
+
+    private var audioScript: String {
+        guard let file = Bundle.main.url(forResource: "BiliAudio", withExtension: "js"),
+              let script = try? String(contentsOf: file, encoding: .utf8),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return "" }
+        func value(_ key: String) -> String? { items.first { $0.name == key }?.value }
+        guard let id = value("bvid") ?? value("aid").map({ "av" + $0 }) else { return "" }
+        let options: [String: Any] = [
+            "session": progress.session.uuidString, "id": id, "page": value("p").flatMap(Int.init) ?? 1,
+            "start": value("t").flatMap(Int.init) ?? 0, "end": chapterEnd as Any? ?? NSNull(),
+            "quality": progress.quality.rawValue, "autoplay": value("autoplay") == "1",
+            "muted": audio?.muted ?? false, "volume": audio?.volume ?? 1
+        ]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: options) else { return "" }
+        return """
+        \(script)
+        (() => {
+            const options = \(String(decoding: encoded, as: UTF8.self));
+            const handlers = window.webkit.messageHandlers;
+            try {
+                const player = createBiliAudio(options,
+                    (url, first, last) => handlers.museRead.postMessage({ url, first: first ?? null, last: last ?? null }),
+                    event => handlers.museMedia.postMessage(event));
+                window.museToggle = player.toggle;
+                window.museRetryPlay = player.retryPlay;
+                window.museAudio = player.setAudio;
+                window.museChapter = player.chapter;
+                window.museSeek = player.seek;
+            } catch { handlers.museMedia.postMessage({ event: 'error', session: options.session }); }
+        })();
+        """
+    }
 
     private var eventScript: String {
         let initial = audio.map { "{ muted: \($0.muted), volume: \($0.volume) }" } ?? "null"
@@ -439,37 +688,70 @@ private struct OfficialPlayer: PlatformWebView {
     """
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
         let failed: Binding<Bool>
         let progress: MusicLibrary.VideoProgress
         let audioChanged: (MusicLibrary.VideoAudio) -> Void
         let started: () -> Void
         let ended: (MusicLibrary.VideoAudio) -> Void
         private var pendingPlay: Bool
+        let client: VideoClient?
         var disposed = false
 
-        init(_ player: OfficialPlayer) {
+        init(_ player: BiliPlayer) {
             failed = player.$failed
             progress = player.progress
             audioChanged = player.audioChanged
             pendingPlay = player.requestPlay
+            client = progress.usesAudio ? VideoClient() : nil
             started = player.started
             ended = player.ended
         }
 
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                                   replyHandler: @escaping (Any?, String?) -> Void) {
+            guard !disposed, let client, message.frameInfo.isMainFrame,
+                  message.webView?.url?.absoluteString == "https://muse.invalid/",
+                  let body = message.body as? [String: Any], let address = body["url"] as? String,
+                  let url = URL(string: address) else { replyHandler(nil, "Invalid request"); return }
+            let first = body["first"] as? Int, last = body["last"] as? Int
+            Task {
+                do { replyHandler(try await client.audioResource(url, first: first, last: last), nil) }
+                catch { replyHandler(nil, "Audio unavailable") }
+            }
+        }
+
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             let frame = message.frameInfo
-            guard !disposed, !failed.wrappedValue, frame.isMainFrame,
-                  frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com" else { return }
+            guard !disposed, !failed.wrappedValue, frame.isMainFrame else { return }
+            if progress.usesAudio {
+                guard message.webView?.url?.absoluteString == "https://muse.invalid/" else { return }
+            } else {
+                guard frame.securityOrigin.protocol == "https", frame.securityOrigin.host == "player.bilibili.com" else { return }
+            }
             guard let event = message.body as? [String: Any], let kind = event["event"] as? String,
                   event["session"] as? String == progress.session.uuidString else { return }
-            // A background page's own autoplay can be denied even with autoplay=1.
-            if pendingPlay, kind == "ready", let view = message.webView {
+            // WebKit can reject autoplay in a hidden window. Retry only the
+            // requested selection, once, from the native player.
+            if pendingPlay, progress.usesAudio, kind == "paused", event["blocked"] as? Bool == true,
+               let view = message.webView {
+                pendingPlay = false
+                let session = progress.session
+                view.callAsyncJavaScript("window.museRetryPlay(token)", arguments: ["token": session.uuidString],
+                                         in: frame, in: .defaultClient) { [weak progress] result in
+                    if case .failure = result, let progress, progress.session == session {
+                        progress.state = .paused
+                    }
+                }
+                return
+            }
+            if pendingPlay, !progress.usesAudio, kind == "ready", let view = message.webView {
                 pendingPlay = false
                 view.evaluateJavaScript("window.musePlaySelection?.()", in: frame, in: .defaultClient)
                 return
             }
             switch kind {
+            case "error" where progress.usesAudio: failed.wrappedValue = true; return
             case "waiting": progress.state = .buffering; return
             case "blocked", "error": progress.state = .failed; return
             default: break
@@ -488,6 +770,7 @@ private struct OfficialPlayer: PlatformWebView {
                 audioChanged(audio)
                 started()
             case "paused":
+                if progress.usesAudio { pendingPlay = false }
                 progress.state = .paused
                 audioChanged(audio)
             case "volume": audioChanged(audio)
@@ -499,6 +782,10 @@ private struct OfficialPlayer: PlatformWebView {
         func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             let target = action.request.url
+            if progress.usesAudio {
+                decisionHandler(target?.absoluteString == "https://muse.invalid/" ? .allow : .cancel)
+                return
+            }
             if action.targetFrame?.isMainFrame == false || (target?.scheme == "https" && target?.host == "player.bilibili.com") {
                 decisionHandler(.allow)
             } else { decisionHandler(.cancel) }
@@ -528,9 +815,13 @@ private struct OfficialPlayer: PlatformWebView {
         config.websiteDataStore = .nonPersistent()
         let controller = config.userContentController
         controller.add(context.coordinator, contentWorld: .defaultClient, name: "museMedia")
-        controller.addUserScript(WKUserScript(source: eventScript, injectionTime: .atDocumentStart,
+        if progress.usesAudio {
+            controller.addScriptMessageHandler(context.coordinator, contentWorld: .defaultClient, name: "museRead")
+        }
+        let script = progress.usesAudio ? audioScript : eventScript
+        controller.addUserScript(WKUserScript(source: script, injectionTime: progress.usesAudio ? .atDocumentEnd : .atDocumentStart,
                                              forMainFrameOnly: true, in: .defaultClient))
-        if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: {
+        if progress.usesAudio || URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: {
             $0.name == "autoplay" && $0.value == "1"
         }) == true { config.mediaTypesRequiringUserActionForPlayback = [] }
         #if os(iOS)
@@ -562,12 +853,23 @@ private struct OfficialPlayer: PlatformWebView {
             }
         }
         view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url: url, timeoutInterval: 15))
+        if progress.usesAudio {
+            if script.isEmpty {
+                DispatchQueue.main.async { failed = true }
+            } else {
+                view.loadHTMLString("<!doctype html><body></body>", baseURL: URL(string: "https://muse.invalid/"))
+            }
+        } else {
+            view.load(URLRequest(url: url, timeoutInterval: 15))
+        }
         return view
     }
 
     private static func stop(_ view: WKWebView, _ coordinator: Coordinator) {
         coordinator.disposed = true
+        coordinator.client?.cancel()
+        view.configuration.userContentController.removeAllUserScripts()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "museRead", contentWorld: .defaultClient)
         view.configuration.userContentController.removeScriptMessageHandler(forName: "museMedia", contentWorld: .defaultClient)
         view.navigationDelegate = nil
         view.stopLoading()

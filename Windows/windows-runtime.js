@@ -14,6 +14,12 @@
   }
   function applyState(saved) {
     if (Array.isArray(saved.tracks)) {
+      // Older timestamp imports only stored the length up to the next chapter.
+      for (const track of saved.tracks) {
+        if (track.kind === 'B 站' && track.end === undefined && track.d > 0) {
+          track.end = Number(track.start || 0) + Number(track.d);
+        }
+      }
       tracks.splice(0, tracks.length, ...saved.tracks);
       ids.splice(0, ids.length, ...tracks.map(track => track.id));
     }
@@ -39,15 +45,284 @@
   }
   const originalStart = start;
   start = function () { const track = song(); if (track?.kind === '本地' && track.url) audio.src = fileURL(track.url); const result = originalStart(); persist(); return result; };
+  const originalPause = pause;
+  pause = function () {
+    if (biliAudio) biliAudio.pause();
+    else originalPause();
+  };
   const originalSelect = select;
-  select = function (id, queue, auto) { const result = originalSelect(id, queue, auto); persist(); return result; };
+  select = function (id, queue, auto) {
+    if (!tracks[id]) return;
+    stopBili();
+    if (queue && tracks[id].kind === 'B 站') queue = queue.filter(i => tracks[i].kind === 'B 站');
+    originalSelect(id, queue, auto);
+    persist();
+  };
+  let dragging = false;
+  // Preview a pointer drag locally. Only the final position should cost a range request.
+  document.addEventListener('input', event => {
+    const slider = event.target;
+    if (!biliAudio || slider.dataset.range !== 'seek' || !slider.matches(':active')) return;
+    event.stopImmediatePropagation();
+    dragging = true;
+    slider.style.setProperty('--v', 100 * slider.value / slider.max + '%');
+    slider.parentElement.querySelector('.elapsed').textContent = clock(+slider.value);
+  }, true);
+  document.addEventListener('change', event => {
+    if (!biliAudio || event.target.dataset.range !== 'seek') return;
+    dragging = false;
+    seek(+event.target.value);
+  });
+  document.addEventListener('pointerup', () => { dragging = false; });
+  document.addEventListener('pointercancel', () => { dragging = false; });
   const originalSeek = seek;
-  seek = function (seconds) { const result = originalSeek(seconds); persist(); return result; };
+  seek = function (seconds) {
+    if (biliAudio) biliAudio.seek(seconds, null, session);
+    else originalSeek(seconds);
+    persist();
+  };
   const originalVol = vol;
-  vol = function (value) { const result = originalVol(value); persist(); return result; };
+  vol = function (value) {
+    originalVol(value);
+    biliAudio?.setAudio(value === 0, value);
+    persist();
+  };
+  const lyricLimit = 512 * 1024;
+  const lyricKey = text => text.normalize('NFKC').toLowerCase().replace(/\s/g, '');
+
+  function validLyrics(lyrics) {
+    const lines = lyrics?.lines;
+    if (!Array.isArray(lines) || !lines.length || lines.length > 5000) return false;
+    const encoder = new TextEncoder();
+    let previous = -1, size = 0;
+    for (const line of lines) {
+      if (!Number.isSafeInteger(line?.milliseconds) || line.milliseconds <= previous ||
+          typeof line.text !== 'string' || !line.text.length) return false;
+      previous = line.milliseconds;
+      size += encoder.encode(line.text).length;
+      if (size > lyricLimit) return false;
+    }
+    return true;
+  }
+
+  async function readLyrics(file) {
+    if (file.size > lyricLimit) throw Error('歌词文件超过 512 KB。');
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let encoding = 'utf-8';
+    if (bytes[0] === 255 && bytes[1] === 254) encoding = 'utf-16le';
+    if (bytes[0] === 254 && bytes[1] === 255) encoding = 'utf-16be';
+    const text = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+    if (text.includes('\0')) throw Error('无效编码');
+    const entries = [];
+    let title, artist, offset = 0, size = 0;
+    const encoder = new TextEncoder();
+    for (const raw of text.split(/[\r\n]+/)) {
+      const line = raw.trim();
+      const tag = line.match(/^\[(ti|ar|offset):(.+)\]$/i);
+      if (tag) {
+        const key = tag[1].toLowerCase(), value = tag[2].trim();
+        if (key === 'ti' && value) title = lyricKey(value);
+        if (key === 'ar' && value) artist = lyricKey(value);
+        if (key === 'offset' && /^[+-]?\d{1,8}$/.test(value)) offset = Number(value);
+        continue;
+      }
+      const stamp = /\[(\d{1,4}):([0-5]\d)(?:[.:](\d{1,3}))?\]\s*/y;
+      const times = [];
+      let match, cursor = 0;
+      while ((match = stamp.exec(line))) {
+        times.push((Number(match[1]) * 60 + Number(match[2])) * 1000 + Number((match[3] || '').padEnd(3, '0')));
+        if (times.length + entries.length > 5000) throw Error('时间点过多');
+        cursor = stamp.lastIndex;
+      }
+      const words = line.slice(cursor).trim();
+      if (!words || !times.length) continue;
+      size += encoder.encode(words).length * times.length;
+      if (size > lyricLimit) throw Error('歌词过长');
+      for (const time of times) entries.push({ time, words });
+    }
+    const lines = [];
+    for (const { time, words } of entries.sort((a, b) => a.time - b.time)) {
+      const milliseconds = Math.max(0, time - offset);
+      if (lines.at(-1)?.milliseconds === milliseconds) lines.at(-1).text += '\n' + words;
+      else lines.push({ milliseconds, text: words });
+    }
+    if (!validLyrics({ lines })) throw Error('无效歌词');
+    return { title, artist, name: lyricKey(file.name.replace(/\.[^.]+$/, '')), lyrics: { lines } };
+  }
+
+  function saveLyrics(changes) {
+    const next = snapshot();
+    next.tracks = tracks.map(track => changes.has(track) ? { ...track, lyrics: changes.get(track) } : track);
+    if (!persist(next)) return false;
+    for (const [track, lyrics] of changes) track.lyrics = lyrics;
+    closeSheet();
+    if (full) player();
+    return true;
+  }
+
+  function pickLyrics(track) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.lrc,.txt';
+    input.multiple = !track;
+    input.onchange = async () => {
+      const files = [];
+      for (const file of input.files) {
+        try { files.push(await readLyrics(file)); } catch { /* Skip unreadable candidates. */ }
+      }
+      if (track) {
+        if (!tracks.includes(track)) return toast('歌曲已移除，请重新选择。');
+        if (!files.length) return toast('请使用带时间戳的 LRC，最大 512 KB。');
+        if (saveLyrics(new Map([[track, files[0].lyrics]]))) toast('歌词已导入');
+        return;
+      }
+      const index = new Map();
+      for (const song of tracks) {
+        if (song.kind === '示例') continue;
+        const title = lyricKey(song.title), artist = lyricKey(song.artist);
+        for (const key of [title, title + '-' + artist, artist + '-' + title]) {
+          if (!index.has(key)) index.set(key, new Set());
+          index.get(key).add(song);
+        }
+      }
+      const changes = new Map(), seen = new Set();
+      for (const file of files) {
+        const found = [...(index.get(file.title || file.name) || [])].filter(song =>
+          (!file.title || file.title === lyricKey(song.title)) && (!file.artist || file.artist === lyricKey(song.artist)));
+        if (found.length !== 1 || found[0].lyrics) continue;
+        const song = found[0];
+        if (seen.has(song)) changes.delete(song);
+        else changes.set(song, file.lyrics);
+        seen.add(song);
+      }
+      if (changes.size && !saveLyrics(changes)) return;
+      toast('已匹配 ' + changes.size + ' 首，跳过 ' + (input.files.length - changes.size) + ' 份。可在歌曲菜单单独导入。');
+    };
+    input.click();
+  }
+
+  function matchingLyrics(track) {
+    const artist = lyricKey(track.artist);
+    if (['', '未知歌手', '本地音乐', 'b站'].includes(artist)) return null;
+    const title = lyricKey(track.title);
+    let match = null;
+    for (const other of tracks) {
+      if (other === track || !other.lyrics || lyricKey(other.title) !== title || lyricKey(other.artist) !== artist) continue;
+      if (match && (match.lines.length !== other.lyrics.lines.length || match.lines.some((line, i) =>
+        line.milliseconds !== other.lyrics.lines[i].milliseconds || line.text !== other.lyrics.lines[i].text))) return null;
+      match = other.lyrics;
+    }
+    return match;
+  }
+
+  // Online subtitles belong only to the open lyrics panel, never to the saved track.
+  let captions = null;
+
+  function chapterLines(track, result) {
+    const start = Number(track.start || result.start || 0);
+    const end = track.end > start ? track.end : Infinity;
+    const grouped = new Map();
+    for (const { from, to, content } of result.body) {
+      if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from || to > 31536000 ||
+          from >= end || to <= start || typeof content !== 'string' || !content.trim()) continue;
+      const milliseconds = Math.round(Math.max(0, from - start) * 1000);
+      const endMilliseconds = Math.round((Math.min(end, to) - start) * 1000);
+      if (endMilliseconds <= milliseconds) continue;
+      const line = grouped.get(milliseconds);
+      if (line) {
+        line.text += '\n' + content.trim();
+        line.endMilliseconds = Math.max(line.endMilliseconds, endMilliseconds);
+      } else grouped.set(milliseconds, { milliseconds, endMilliseconds, text: content.trim() });
+    }
+    return [...grouped.values()].sort((a, b) => a.milliseconds - b.milliseconds);
+  }
+
+  async function loadCaptions(track, login = false) {
+    const request = { track, status: 'loading' };
+    captions = request;
+    try {
+      if (login) await window.museWindows.captionLogin();
+      if (captions !== request) return;
+      const result = await window.museWindows.captions(track.url);
+      if (captions !== request) return;
+      request.status = result.status;
+      if (result.status === 'ready') {
+        request.label = result.label;
+        request.lines = chapterLines(track, result);
+        if (!request.lines.length) request.status = 'empty';
+      }
+    } catch { request.status = 'error'; }
+    if (captions === request && full && song() === track && !track.lyrics) {
+      $('lines').innerHTML = lyricText();
+      syncLyrics();
+    }
+  }
+
+  function currentLines() {
+    const track = song();
+    return track?.lyrics?.lines ?? (captions?.track === track ? captions?.lines : null);
+  }
+
+  const originalFold = fold;
+  fold = function () { captions = null; originalFold(); };
+  const originalLyricText = lyricText;
+  lyricText = function () {
+    const track = song();
+    if (track.kind !== 'B 站' || track.lyrics) captions = null;
+    else if (captions?.track !== track) loadCaptions(track);
+    if (track.kind === '示例') return originalLyricText();
+    const lines = currentLines();
+    const status = captions?.status;
+    const message = { loading: '正在获取 B 站字幕', login: 'B 站要求登录后查看字幕',
+      missing: '这个分 P 暂无可用的独立字幕', empty: '这首歌的时间范围内没有字幕', error: '暂时无法读取 B 站字幕' };
+    if (!lines?.length) return '<div class="sourceInfo"><h2>' + (message[status] || '这首歌还没有歌词') + '</h2>' +
+      (status === 'login' ? '<button class="round white" data-a="captionLogin">登录 B 站查看字幕</button>' : '') +
+      (status === 'error' || status === 'login' ? '<button class="round white" data-a="captionRetry">重新获取</button>' : '') +
+      (matchingLyrics(track) ? '<button class="round white" data-a="reuseLrc:' + current + '">使用资料库匹配的歌词</button>' : '') +
+      '<button class="round white" data-a="lrc:' + current + '">导入 LRC 歌词</button>' +
+      (track.kind === 'B 站' ? '<button class="round white" data-a="external:' + current + '">打开原视频</button>' : '') + '</div>';
+    return (captions ? '<small>B 站字幕 · ' + esc(captions.label) + '</small>' : '') +
+      '<div id="syncedLines" style="max-height:65vh;overflow:auto;scrollbar-width:none;padding:22vh 0;overflow-wrap:anywhere">' +
+      lines.map((line, index) => '<button data-a="seekLrc:' + index + '" style="white-space:pre-line">' +
+        esc(line.text) + '</button>').join('') + '</div>';
+  };
+  function syncLyrics() {
+    const panel = $('syncedLines');
+    const lines = currentLines();
+    if (!panel || !lines) return;
+    let low = 0, high = lines.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (lines[middle].milliseconds <= pos * 1000) low = middle + 1;
+      else high = middle;
+    }
+    const expired = low > 0 && lines[low - 1].endMilliseconds <= pos * 1000;
+    const key = expired ? 'gap' : String(low);
+    if (panel.dataset.active === key) return;
+    panel.dataset.active = key;
+    panel.querySelector('.focus')?.classList.remove('focus');
+    if (expired) return;
+    const active = panel.children[low - 1];
+    if (active) {
+      active.classList.add('focus');
+      active.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    } else panel.scrollTop = 0;
+  }
+  const originalPlayer = player;
+  player = function () { originalPlayer(); syncLyrics(); };
+  const originalProgressUpdate = progressUpdate;
+  progressUpdate = function () { originalProgressUpdate(); if (full) syncLyrics(); };
+
   const originalMenu = menu;
   menu = function (id) {
     originalMenu(id);
+    const track = tracks[id];
+    if (track.kind !== '示例') {
+      const body = $('sheet').querySelector('.sheetBody');
+      if (!track.lyrics && matchingLyrics(track)) body.insertAdjacentHTML('beforeend', item('reuseLrc:' + id, 'lyric', '使用资料库匹配的歌词'));
+      body.insertAdjacentHTML('beforeend', item('lrc:' + id, 'lyric', track.lyrics ? '替换 LRC 歌词' : '导入 LRC 歌词'));
+      if (track.lyrics) body.insertAdjacentHTML('beforeend', item('removeLrc:' + id, 'x', '移除歌词'));
+    }
     const button = document.createElement('button');
     button.className = 'row hover menuItem accent';
     button.textContent = '从资料库删除';
@@ -95,13 +370,13 @@
 
     closeSheet();
     if (wasCurrent) {
+      stopBili();
       quiet();
       serial++;
       audio.removeAttribute('src');
       audio.load();
       if (full) fold();
     }
-    if (biliTrackID !== null) biliTrackID = biliTrackID === id ? null : remap(biliTrackID);
     applyState(next);
     target = null;
     render();
@@ -113,6 +388,30 @@
 
   const originalAct = act;
   act = function (key) {
+    const [command, value] = key.split(':');
+    if (command === 'captionLogin' || command === 'captionRetry') {
+      loadCaptions(song(), command === 'captionLogin');
+      $('lines').innerHTML = lyricText();
+      return;
+    }
+    if (command === 'lrc') return pickLyrics(tracks[Number(value)]);
+    if (command === 'matchLrc') return pickLyrics();
+    if (command === 'reuseLrc') {
+      const track = tracks[Number(value)];
+      const match = matchingLyrics(track);
+      if (match && !track.lyrics && saveLyrics(new Map([[track, match]]))) toast('已使用资料库歌词');
+      return;
+    }
+    if (command === 'removeLrc') {
+      const track = tracks[Number(value)];
+      return sheet('从这首歌移除歌词？', info(track), foot('clearLrc:' + value, '移除歌词'), true);
+    }
+    if (command === 'clearLrc') return saveLyrics(new Map([[tracks[Number(value)], null]]));
+    if (command === 'seekLrc') {
+      const line = currentLines()?.[Number(value)];
+      if (line && line.milliseconds < song().d * 1000) seek(line.milliseconds / 1000);
+      return;
+    }
     if (key.startsWith('deleteTrack:')) return deleteTrack(Number(key.split(':')[1]));
     if (key === 'browse') {
       window.museWindows.pickAudioFiles().then(paths => {
@@ -130,8 +429,8 @@
       name: mix.name,
       tracks: mix.ids.map(id => {
         const track = tracks[id];
-        return { id: uuid(), title: track.title, artist: track.artist, liked: favorites.has(id), album: track.album || null,
-          source: track.kind === 'B 站' ? { video: { _0: track.url, start: Number(track.start || 0), end: null } } : { missingAudio: {} } };
+        return { id: uuid(), title: track.title, artist: track.artist, liked: favorites.has(id), album: track.album || null, lyrics: track.lyrics,
+          source: track.kind === 'B 站' ? { video: { _0: track.url, start: Number(track.start || 0), end: track.end ?? null } } : { missingAudio: {} } };
       })
     })) };
   }
@@ -145,7 +444,8 @@
         const url = video?._0 || video?.url || video?.link;
         if (!url) continue;
         const id = tracks.length;
-        tracks.push({ id, title: item.title || 'B 站视频', artist: item.artist || 'B 站', album: item.album || list.name, kind: 'B 站', c: 0, d: 0, url, start: Number(video.start || 0), end: video.end == null ? null : Number(video.end) });
+        const lyrics = validLyrics(item.lyrics) ? item.lyrics : undefined;
+        tracks.push({ id, title: item.title || 'B 站视频', artist: item.artist || 'B 站', album: item.album || list.name, kind: 'B 站', c: 0, d: 0, url, lyrics, start: Number(video.start || 0), end: video.end == null ? null : Number(video.end) });
         ids.push(id); order.push(id); idsForList.push(id); if (item.liked) favorites.add(id); added += 1;
       }
       if (idsForList.length) mixes.push({ name: list.name || '导入歌单', tag: '导入资料库', c: 0, ids: idsForList });
@@ -153,47 +453,136 @@
     if (!added) return false;
     persist(); render(); return true;
   }
-  const originalAbout = about;
+  const modeKey = 'muse-bili-source';
+  const qualityKey = 'muse-bili-quality';
+  const mode = () => localStorage.getItem(modeKey) || 'preferAudio';
+  const quality = () => localStorage.getItem(qualityKey) || 'best';
   about = function () {
-    originalAbout();
-    const body = document.querySelector('#sheet .sheetBody');
-    if (!body) return;
-    body.insertAdjacentHTML('beforeend', '<div class="row gap" style="margin-top:14px"><button class="pill" id="windowsExport">导出资料库</button><button class="pill" id="windowsImport">导入 Muse 备份</button></div>');
-    document.querySelector('#windowsExport').onclick = async () => toast(await window.museWindows.exportBackup(exportArchive()) ? '资料库已导出' : '导出已取消');
-    document.querySelector('#windowsImport').onclick = async () => toast(importArchive(await window.museWindows.importBackup()) ? '资料库已导入' : '备份格式无效或没有可导入的 B 站曲目');
+    sheet('播放与资料库',
+      '<label class="label" for="sourceMode">B 站播放来源</label>' +
+      '<select class="field" id="sourceMode"><option value="preferAudio">优先纯音频</option>' +
+      '<option value="audioOnly">仅纯音频</option><option value="video">官方视频</option></select>' +
+      '<label class="label" for="qualityMode">纯音频音质</label>' +
+      '<select class="field" id="qualityMode"><option value="best">最高可用音质</option>' +
+      '<option value="standard">标准音质</option><option value="saving">省流音质</option></select>' +
+      notice('下次加载时生效。优先纯音频在开播前无法加载音轨时会转为视频。仅纯音频可避免视频流量。') +
+      item('matchLrc', 'lyric', '批量匹配 LRC 歌词') +
+      '<div class="row gap"><button class="pill" id="windowsExport">导出资料库</button>' +
+      '<button class="pill" id="windowsImport">导入 Muse 备份</button></div>');
+    $('sourceMode').value = mode();
+    $('qualityMode').value = quality();
+    $('qualityMode').disabled = mode() === 'video';
+    $('sourceMode').onchange = event => {
+      localStorage.setItem(modeKey, event.target.value);
+      $('qualityMode').disabled = mode() === 'video';
+    };
+    $('qualityMode').onchange = event => localStorage.setItem(qualityKey, event.target.value);
+    $('windowsExport').onclick = async () => toast(await window.museWindows.exportBackup(exportArchive()) ? '资料库已导出' : '导出已取消');
+    $('windowsImport').onclick = async () => toast(importArchive(await window.museWindows.importBackup()) ? '资料库已导入' : '备份格式无效或没有可导入的 B 站曲目');
   };
-  window.museWindows.onCommand(command => { if (command === 'toggle') return running ? pause() : start(); if (command === 'prev') return skip(-1); if (command === 'next') return skip(1); });
-  const originalSource = source;
-  let biliTrackID = null;
-  let biliStartedAt = 0;
-  source = function (id) {
-    const track = tracks[id]; const match = track?.url?.match(/video\/(BV[A-Za-z0-9]+|av\d+)/i);
-    if (!match) return originalSource(id);
-    const code = match[1]; const query = code.startsWith('BV') ? 'bvid=' + code : 'aid=' + code.slice(2);
-    const playerURL = 'https://player.bilibili.com/player.html?' + query + '&p=' + Number(track.p || 1) + '&t=' + Number(track.start || 0) + '&autoplay=1&danmaku=0';
-    biliTrackID = id;
-    biliStartedAt = Date.now() - Number(track.start || 0) * 1000;
-    running = true;
-    sheet('在 B 站播放', info(track) + '<iframe class="biliFrame" src="' + playerURL + '" allow="autoplay; fullscreen" allowfullscreen></iframe>' + notice('官方播放器已嵌入 Muse。'), '', true);
-    dock();
-  };
+  window.museWindows.onCommand(command => act(command));
+
+  let session = 0;
+  function stopBili() {
+    session++;
+    dragging = false;
+    biliAudio?.stop();
+    biliAudio = null;
+    if (document.querySelector('.biliFrame')) closeSheet();
+  }
+
+  function videoPlayer(track, options, fallback) {
+    const query = options.id.startsWith('BV') ? 'bvid=' + options.id : 'aid=' + options.id.slice(2);
+    const url = 'https://player.bilibili.com/player.html?' + query + '&p=' + options.page +
+      '&t=' + Math.floor(options.start + pos) + '&autoplay=1&danmaku=0';
+    sheet(fallback ? '纯音频不可用，已切换到视频' : 'B 站视频', info(track) +
+      '<iframe class="biliFrame" style="width:100%;aspect-ratio:16/9;border:0" src="' + url +
+      '" allow="autoplay; fullscreen" allowfullscreen></iframe>');
+  }
+
   window.addEventListener('message', event => {
-    if (!event.origin.includes('bilibili.com') || !event.data) return;
-    const message = typeof event.data === 'string' ? (() => { try { return JSON.parse(event.data); } catch { return null; } })() : event.data;
+    const frame = document.querySelector('.biliFrame');
+    if (!frame || event.source !== frame.contentWindow || event.origin !== 'https://player.bilibili.com') return;
+    let message = event.data;
+    if (typeof message === 'string') {
+      try { message = JSON.parse(message); } catch { return; }
+    }
     const seconds = Number(message?.currentTime ?? message?.data?.currentTime);
-    if (!Number.isFinite(seconds) || biliTrackID === null) return;
-    const track = tracks[biliTrackID];
-    if (!track) return;
-    pos = Math.max(0, seconds - Number(track.start || 0));
-    track.d = Math.max(track.d || 0, pos);
+    if (!Number.isFinite(seconds) || !song()) return;
+    pos = Math.max(0, seconds - Number(song().start || 0));
+    song().d = Math.max(song().d || 0, pos);
     progressUpdate();
-    persist();
   });
-  setInterval(() => {
-    if (biliTrackID === null || !running || !document.querySelector('.biliFrame')) return;
-    pos = Math.max(0, (Date.now() - biliStartedAt) / 1000 - Number(tracks[biliTrackID]?.start || 0));
-    progressUpdate();
-  }, 500);
+
+  function unavailable(options) {
+    if (session !== options.session) return;
+    stopBili();
+    running = false;
+    dock();
+    if (options.mode === 'preferAudio' && mode() !== 'audioOnly' && !options.started) videoPlayer(song(), options, true);
+    else toast('纯音频不可用，请点击播放重试或更换播放来源。');
+  }
+
+  function onAudio(event, options) {
+    if (event.session !== session || !song()) return;
+    switch (event.event) {
+      case 'progress':
+        pos = event.elapsed;
+        song().d = event.duration;
+        if (!dragging) progressUpdate();
+        return;
+      case 'playing':
+      case 'paused':
+        options.started = true;
+        if (running === (event.event === 'playing')) return;
+        running = event.event === 'playing';
+        dragging = false;
+        dock();
+        persist();
+        break;
+      case 'ended':
+        running = false;
+        pos = 0;
+        dock();
+        if (repeat || shuffled || order.indexOf(current) + 1 < order.length) skip(1, true);
+        else persist();
+        break;
+      case 'error': unavailable(options); break;
+    }
+  }
+
+  const originalSource = source;
+  source = async function (id) {
+    if (biliAudio) { biliAudio.play(); return; }
+    const token = ++session;
+    const track = tracks[id];
+    const selected = mode();
+    if (!URL.canParse(track.url)) return toast('链接无效，请检查曲目信息。');
+    let url = new URL(track.url);
+    if (url.hostname === 'b23.tv') {
+      const target = await window.museWindows.resolveShort(url.href).catch(() => null);
+      if (token !== session) return;
+      if (target) url = new URL(target);
+    }
+    const match = url.pathname.match(/^\/video\/(BV[A-Za-z0-9]{10}|av\d+)\/?$/);
+    if (!match) {
+      if (selected === 'audioOnly') toast('无法解析音频，请使用完整的 B 站链接。');
+      else originalSource(id);
+      return;
+    }
+    const start = Number(track.start || url.searchParams.get('t') || 0);
+    const page = Number(url.searchParams.get('p') || track.p || 1);
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(page) || page < 1) return;
+    const end = Number.isFinite(track.end) && track.end > start ? track.end : null;
+    const options = {
+      id: match[1], page, start, end, session: token,
+      mode: selected, quality: quality(), elapsed: pos, autoplay: true, muted: !volume, volume
+    };
+    if (selected === 'video') { videoPlayer(track, options, false); return; }
+    try {
+      biliAudio = createBiliAudio(options, window.museWindows.readAudio, event => onAudio(event, options));
+    } catch { unavailable(options); }
+  };
   const originalSave = save;
   save = function () { draft.forEach(track => { if (track.path) { track.url = fileURL(track.path); delete track.path; } }); const result = originalSave(); persist(); return result; };
   restore(); setInterval(persist, 3000); window.addEventListener('beforeunload', () => persist()); render();

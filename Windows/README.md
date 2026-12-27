@@ -1,6 +1,6 @@
 # Muse Windows 客户端
 
-Windows 端采用 Electron 外壳，界面复用 Prototypes/Muse.html，不影响现有 macOS 和 iPhone 目标。prepare.cjs 会在启动或打包前从原型目录复制最新界面。
+Windows 端采用 Electron 外壳。prepare.cjs 在启动或打包前将 Prototypes/Muse.html、App/BiliAudio.js 和 Windows/windows-runtime.js 合并到 renderer/Muse.html。
 
 ## 开发运行
 
@@ -17,4 +17,6 @@ Windows 端采用 Electron 外壳，界面复用 Prototypes/Muse.html，不影�
 
 安装包和免安装包会输出到 Windows/dist。
 
-当前 Windows 外壳已经提供窗口生命周期、外部链接交给系统浏览器，以及原生音频文件选择和受限读取接口。现有原型中的示例数据仍属于演示数据，真实资料库、Windows 本地音频持久化、系统媒体键和 B 站内嵌播放需要继续把 MusicLibrary 的 Apple 实现迁移到 Windows 播放服务后接入。迁移会保持 library-v1.json 的备份格式，便于 Mac 与 Windows 之间通过 Muse 备份文件传递资料库。
+在左下角「关于与设置 → 播放与资料库」选择 B 站播放来源和音质，下一次加载生效。默认优先纯音频，开播前音轨不可用时会切换到官方视频。选择「仅纯音频」和「省流音质」可避免加载视频并使用最低可用码率。纯音频支持分 P、分曲、进度拖动和连播。视频模式使用官方内嵌播放器。Windows 10 和 11 上的安装、媒体键和真实播放仍待实机验证。
+
+在「关于与设置 → 批量匹配 LRC 歌词」选择文件，或在单曲菜单手动导入。点播放条的封面展开播放器。B 站曲目缺少本地歌词时会自动获取当前分 P 的独立字幕。需要登录时，在 B 站官方页面完成登录后关闭登录窗口，Muse 会重新获取。在线字幕仅在内存中显示，退出 Muse 后清除本次登录。B 站纯音频按分曲时间高亮，点行可跳转。资料库中同名同歌手的唯一版本可直接复用。

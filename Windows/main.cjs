@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, shell, Tray } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, session, shell, Tray } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const rendererPath = path.join(__dirname, "renderer", "Muse.html");
@@ -20,7 +20,7 @@ function createWindow() {
   mainWindow.loadFile(rendererPath);
 }
 function installTray() {
-  tray = new Tray(nativeImage.createEmpty());
+  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, "renderer", "tray.png")));
   tray.setToolTip("Muse");
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: "显示 Muse", click: () => { mainWindow?.show(); mainWindow?.focus(); } },
@@ -37,9 +37,132 @@ ipcMain.handle("muse:pick-audio", async () => {
   const result = await dialog.showOpenDialog(mainWindow, { title: "选择音乐文件", properties: ["openFile", "multiSelections"], filters: [{ name: "音频文件", extensions: ["mp3", "m4a", "wav", "flac", "aac", "ogg", "aiff"] }] });
   return result.canceled ? [] : result.filePaths;
 });
-ipcMain.handle("muse:read-file", async (_event, filePath) => {
-  if (typeof filePath !== "string" || !path.isAbsolute(filePath)) return null;
-  try { const stat = await fs.promises.stat(filePath); if (!stat.isFile() || stat.size > 128 * 1024 * 1024) return null; return (await fs.promises.readFile(filePath)).toString("base64"); } catch { return null; }
+async function resolveShort(address) {
+  const short = new URL(address);
+  if (short.origin !== 'https://b23.tv' || !/^\/[A-Za-z0-9_-]+\/?$/.test(short.pathname)) return null;
+  const response = await fetch(short.origin + short.pathname, { redirect: 'manual', signal: AbortSignal.timeout(6000) });
+  await response.body?.cancel();
+  const target = new URL(response.headers.get('location'));
+  return ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'].includes(target.hostname) ? target.href : null;
+}
+ipcMain.handle("muse:resolve-short", async (event, address) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) return null;
+  return resolveShort(address);
+});
+
+// Only the official login window and the fixed subtitle metadata URL share this in-memory partition.
+const captionSession = () => session.fromPartition('muse-captions');
+let loginWindow;
+ipcMain.handle('muse:caption-login', async event => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) return;
+  if (loginWindow) { loginWindow.focus(); return; }
+  const win = new BrowserWindow({ parent: mainWindow, modal: true, width: 950, height: 650,
+    title: 'B 站字幕登录 · 登录后关闭此窗口', autoHideMenuBar: true,
+    webPreferences: { session: captionSession(), contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  loginWindow = win;
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.on('page-title-updated', event => event.preventDefault());
+  function checkLoginPage(event) {
+    if (event.isMainFrame && new URL(event.url).origin !== 'https://passport.bilibili.com') event.preventDefault();
+  }
+  win.webContents.on('will-navigate', checkLoginPage);
+  win.webContents.on('will-redirect', checkLoginPage);
+  const closed = new Promise(resolve => win.once('closed', () => { loginWindow = null; resolve(); }));
+  try { await win.loadURL('https://passport.bilibili.com/login'); }
+  catch (error) {
+    if (!win.isDestroyed()) win.close();
+    throw error;
+  }
+  await closed;
+});
+
+async function readBody(response, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > limit) throw Error('Response too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function captionJSON(url, authenticated = false) {
+  const options = { redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000),
+    headers: { Referer: 'https://www.bilibili.com/' } };
+  const response = authenticated ? await captionSession().fetch(url, { ...options, credentials: 'include' })
+    : await fetch(url, { ...options, credentials: 'omit' });
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    throw Error('Subtitle request failed');
+  }
+  return JSON.parse((await readBody(response, 4000000)).toString('utf8'));
+}
+
+function captionURL(address) {
+  if (!address || !URL.canParse(address, 'https://subtitle.bilibili.com/')) return null;
+  const url = new URL(address, 'https://subtitle.bilibili.com/');
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.port ||
+      !(url.hostname === 'subtitle.bilibili.com' || url.hostname.endsWith('.hdslb.com')) ||
+      !url.pathname.startsWith('/bfs/')) return null;
+  url.protocol = 'https:';
+  return url.href;
+}
+
+function captionRank(track) {
+  const lang = String(track.lan || '').toLowerCase();
+  const rank = ['zh-hans', 'zh-cn', 'zh', 'zh-hant', 'zh-tw', 'zh-hk'].indexOf(lang.replace(/^ai-/, ''));
+  return (lang.startsWith('ai-') || track.ai_type > 0 ? 10 : 0) + (rank < 0 ? 6 : rank);
+}
+
+ipcMain.handle('muse:captions', async (event, address) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) throw Error('Invalid frame');
+  let url = new URL(address);
+  if (url.hostname === 'b23.tv') url = new URL(await resolveShort(address));
+  const id = url.pathname.match(/^\/video\/(BV[A-Za-z0-9]{10}|av\d+)\/?$/)?.[1];
+  if (!id || !['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'].includes(url.hostname)) throw Error('Invalid video');
+  const query = id.startsWith('av') ? 'aid=' + id.slice(2) : 'bvid=' + id;
+  const page = Number(url.searchParams.get('p') || 1);
+  const info = await captionJSON('https://api.bilibili.com/x/web-interface/view?' + query);
+  const cid = info.data?.pages?.find(part => part.page === page)?.cid;
+  if (info.code !== 0 || !Number.isSafeInteger(cid) || cid <= 0) throw Error('Invalid part');
+  const player = await captionJSON('https://api.bilibili.com/x/player/v2?' + query + '&cid=' + cid, true);
+  if (player.code === -101) return { status: 'login' };
+  if (player.code !== 0 || !player.data || (player.data.cid && player.data.cid !== cid)) throw Error('Invalid response');
+  const list = player.data.subtitle?.subtitles ?? [];
+  const track = list.filter(item => captionURL(item.subtitle_url)).sort((a, b) => captionRank(a) - captionRank(b))[0];
+  if (!track) {
+    if (player.data.need_login_subtitle) return { status: 'login' };
+    if (list.length || !player.data.subtitle) throw Error('Invalid subtitle');
+    return { status: 'missing' };
+  }
+  const data = await captionJSON(captionURL(track.subtitle_url));
+  if (!Array.isArray(data.body)) throw Error('Invalid subtitle');
+  return { status: 'ready', label: track.lan_doc || track.lan || '字幕', start: Number(url.searchParams.get('t') || 0), body: data.body };
+});
+ipcMain.handle("muse:audio", async (event, address, first, last) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) throw Error("Invalid frame");
+  const url = new URL(address);
+  const metadata = url.hostname === 'api.bilibili.com' &&
+    ['/x/web-interface/view', '/x/player/playurl'].includes(url.pathname);
+  const segment = url.hostname.endsWith('.bilivideo.com') && Number.isSafeInteger(first) &&
+    Number.isSafeInteger(last) && first >= 0 && last >= first && last - first < 1048576;
+  if (url.protocol !== 'https:' || url.port || url.username || (!metadata && !segment)) {
+    throw Error('Invalid audio resource');
+  }
+  const headers = { 'User-Agent': 'Muse/1.0', Referer: 'https://www.bilibili.com/' };
+  if (segment) headers.Range = 'bytes=' + first + '-' + last;
+  const response = await fetch(url.href, {
+    headers, credentials: 'omit', redirect: 'error',
+    cache: 'no-store', signal: AbortSignal.timeout(10000)
+  });
+  if (response.status !== (segment ? 206 : 200) ||
+      (segment && !response.headers.get('content-range')?.startsWith('bytes ' + first + '-' + last + '/'))) {
+    await response.body?.cancel();
+    throw Error('Audio resource unavailable');
+  }
+  const limit = segment ? last - first + 1 : 2000000;
+  return (await readBody(response, limit)).toString(segment ? 'base64' : 'utf8');
 });
 ipcMain.handle("muse:export-backup", async (_event, payload) => {
   const result = await dialog.showSaveDialog(mainWindow, { title: "导出 Muse 资料库备份", defaultPath: "Muse-Library.muse.json", filters: [{ name: "Muse 备份", extensions: ["json"] }] });

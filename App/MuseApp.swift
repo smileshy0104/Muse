@@ -122,6 +122,7 @@ struct LibraryView: View {
     @MuseState private var showingSettings = false
     #endif
     @MuseState private var showingFiles = false
+    @MuseState private var matchingLyrics = false
     @MuseState private var transfer: TransferRequest?
     private struct TransferRequest: Identifiable {
         let id = UUID()
@@ -397,6 +398,8 @@ struct LibraryView: View {
                     Menu {
                         Button("B 站链接", systemImage: "link") { showingVideo = true }
                         Button("复制本地音频到资料库", systemImage: "folder") { showingFiles = true }
+                        Button("批量匹配 LRC 歌词", systemImage: "quote.bubble") { matchingLyrics = true }
+                            .disabled(library.songs.isEmpty)
                         Divider()
                         Button("备份与迁移", systemImage: "arrow.left.arrow.right") { transfer = TransferRequest(playlistID: nil) }
                         #if os(macOS)
@@ -534,6 +537,19 @@ struct LibraryView: View {
             Button("取消", role: .cancel) {}
         } message: { item in
             Text(item.hasFiles ? "同时清理应用内不再使用的音频副本。原始文件会保留。" : "同时清除相关的收藏和最近播放记录。")
+        }
+        .fileImporter(isPresented: $matchingLyrics, allowedContentTypes: [UTType(filenameExtension: "lrc") ?? .data, .plainText], allowsMultipleSelection: true) { result in
+            Task { @MainActor in
+                do {
+                    let urls = try result.get()
+                    importing = true
+                    defer { importing = false }
+                    let count = try await library.matchLyrics(urls)
+                    let hint = count < urls.count ? "\n已跳过已有歌词、匹配不唯一或无法读取的文件。可从「歌曲信息」单独导入。" : ""
+                    library.problem = "已为 \(count) 首歌匹配歌词。" + hint
+                } catch CocoaError.userCancelled { }
+                catch { library.problem = error.localizedDescription }
+            }
         }
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
             Task { @MainActor in

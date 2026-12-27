@@ -236,27 +236,4 @@ private struct PlaybackIndicator: View {
     }
 }
 
-private struct VideoVolume: View {
-    @ObservedObject var progress: MusicLibrary.VideoProgress
-
-    var body: some View {
-        let audio = progress.audio
-        HStack(spacing: 5) {
-            Button {
-                let volume = audio.volume > 0 ? audio.volume : 0.5
-                if let value = MusicLibrary.VideoAudio(muted: !audio.startsMuted, volume: volume) {
-                    progress.setAudio?(value)
-                }
-            } label: {
-                Image(systemName: audio.startsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .frame(width: 28, height: 38).contentShape(Rectangle())
-            }.accessibilityLabel(audio.startsMuted ? "取消静音" : "静音")
-            Slider(value: Binding(get: { audio.startsMuted ? 0 : audio.volume }, set: { volume in
-                if let value = MusicLibrary.VideoAudio(muted: false, volume: volume) {
-                    progress.setAudio?(value)
-                }
-            }), in: 0...1).frame(width: 102).controlSize(.small).tint(.white).accessibilityLabel("视频音量")
-        }.disabled(progress.duration == 0)
-    }
-}
 #endif

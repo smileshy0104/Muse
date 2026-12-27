@@ -24,3 +24,4 @@ library-unreadable-*.json
 Windows/node_modules/
 Windows/dist/
 Windows/renderer/Muse.html
+Windows/renderer/tray.png

@@ -247,6 +247,33 @@ import AVFoundation
         let list = Playlist(name: "分 P 合集", tracks: rows)
         guard music.add(list) else { throw Failure(description: "临时视频歌单") }
         music.openVideo(rows[1], in: rows)
+        let initial = music.videoSession
+        try check(music.videoProgress.usesAudio && music.videoProgress.source == .preferAudio &&
+                  music.videoProgress.quality == .best, "首次加载优先使用最高可用音质")
+        music.audioUnavailable(session: initial)
+        try check(music.videoSession != initial && music.videoProgress.fallback && !music.videoProgress.usesAudio &&
+                  music.video == rows[1] && music.videoRows == rows, "音轨不可用时在原队列回退同一分 P")
+        prefs.set("audioOnly", forKey: "biliSource")
+        prefs.set("saving", forKey: "biliQuality")
+        music.reloadVideo()
+        let strict = music.videoSession
+        music.audioUnavailable(session: initial)
+        try check(music.videoSession == strict && music.videoProgress.state == .loading &&
+                  music.videoProgress.quality == .saving, "省流模式忽略上次会话的错误")
+        music.videoProgress.update(elapsed: 2, duration: 12)
+        music.audioUnavailable(session: strict)
+        try check(music.videoProgress.state == .failed && music.videoProgress.usesAudio &&
+                  music.videoProgress.duration == 0, "仅纯音频失败后停止播放并清空进度")
+        prefs.set("video", forKey: "biliSource")
+        music.reloadVideo()
+        try check(!music.videoProgress.usesAudio && !music.videoProgress.fallback, "可直接选择官方视频")
+        prefs.removeObject(forKey: "biliSource")
+        prefs.removeObject(forKey: "biliQuality")
+        music.reloadVideo()
+        music.videoStarted(rows[1])
+        music.audioUnavailable(session: music.videoSession)
+        try check(music.videoProgress.state == .failed && !music.videoProgress.fallback, "播放中断时避免自动从头播放视频")
+        music.reloadVideo()
         let session = music.videoSession
         music.videoStarted(rows[1], session: session)
         try check(music.videoMode == .ordered && music.nextVideo == rows[2], "默认顺序播放：P2 预览 P3")
@@ -303,6 +330,13 @@ import AVFoundation
         try check(page.state == .ended && music.video == chapters[1], "关闭连播时在当前分曲结束")
         music.reloadVideo()
         try check(page !== music.videoProgress && page.changeChapter == nil, "重新加载时释放旧网页控制器")
+        music.audioUnavailable(session: music.videoSession)
+        let fallback = music.videoProgress
+        fallback.update(elapsed: 1, duration: 10)
+        fallback.changeChapter = { _, _, _ in }
+        prefs.set("audioOnly", forKey: "biliSource")
+        music.stepVideo(forward: true)
+        try check(music.videoProgress.usesAudio && fallback.changeChapter == nil, "切换仅纯音频后下一首分曲释放视频播放器")
     }
 
     @MainActor static func main() async {

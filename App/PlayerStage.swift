@@ -73,7 +73,7 @@ struct CoverPalette: Equatable, Sendable {
     }
 }
 
-private struct AmbientBackground: View {
+struct AmbientBackground: View {
     let palette: CoverPalette
     let playing: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

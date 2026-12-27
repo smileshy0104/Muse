@@ -65,6 +65,7 @@ enum MetadataError: LocalizedError {
 struct VideoMetadata: Decodable {
     struct Page: Decodable {
         let page: Int
+        let cid: Int?
         let part: String
         let duration: Int?
     }
@@ -96,7 +97,7 @@ struct VideoMetadata: Decodable {
         default: throw MetadataError.busy
         }
         guard let video = envelope.data,
-              video.bvid == id || (id.hasPrefix("av") && video.aid == Int(id.dropFirst()) && video.aid != nil),
+              video.bvid == id || (id.hasPrefix("av") && video.aid == Int(id.dropFirst(2)) && video.aid != nil),
               !video.title.isEmpty, !video.pages.isEmpty,
               video.pages.allSatisfy({ $0.page > 0 }), Set(video.pages.map(\.page)).count == video.pages.count
         else { throw MetadataError.invalidResponse }
@@ -170,7 +171,7 @@ extension VideoImport {
     }
 }
 
-private final class VideoClient {
+final class VideoClient {
     private let session: URLSession
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -183,6 +184,25 @@ private final class VideoClient {
     }
     deinit { session.invalidateAndCancel() }
 
+    func cancel() { session.invalidateAndCancel() }
+
+    func audioResource(_ url: URL, first: Int?, last: Int?) async throws -> String {
+        guard url.scheme == "https", let host = url.host, url.port == nil, url.user == nil,
+              url.password == nil else { throw MetadataError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        request.setValue("Muse/1.0", forHTTPHeaderField: "User-Agent")
+        if host == "api.bilibili.com", ["/x/web-interface/view", "/x/player/playurl"].contains(url.path) {
+            let data = try await read(request, limit: 2_000_000)
+            return String(decoding: data, as: UTF8.self)
+        }
+        guard host.hasSuffix(".bilivideo.com"), let first, let last, first >= 0, last >= first,
+              last - first < 1_048_576 else { throw MetadataError.invalidResponse }
+        request.setValue("bytes=\(first)-\(last)", forHTTPHeaderField: "Range")
+        let data = try await read(request, limit: last - first + 1, range: "bytes \(first)-\(last)/")
+        return data.base64EncodedString()
+    }
+
     func resolve(_ url: URL) async throws -> VideoImport.Address {
         let (stream, response) = try await session.bytes(from: url)
         defer { stream.task.cancel() }
@@ -193,10 +213,17 @@ private final class VideoClient {
     }
 
     private func read(_ url: URL, limit: Int) async throws -> Data {
-        let (stream, response) = try await session.bytes(from: url)
+        try await read(URLRequest(url: url), limit: limit)
+    }
+
+    func read(_ request: URLRequest, limit: Int, range: String? = nil) async throws -> Data {
+        let (stream, response) = try await session.bytes(for: request)
         defer { stream.task.cancel() }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+        guard let http = response as? HTTPURLResponse, http.statusCode == (range == nil ? 200 : 206),
               response.expectedContentLength <= limit else { throw MetadataError.invalidResponse }
+        if let range, http.value(forHTTPHeaderField: "Content-Range")?.hasPrefix(range) != true {
+            throw MetadataError.invalidResponse
+        }
         var bytes = Data()
         for try await byte in stream {
             guard bytes.count < limit else { throw MetadataError.invalidResponse }

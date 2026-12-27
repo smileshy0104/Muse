@@ -15,6 +15,29 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var videoMode: VideoMode = .ordered
     private var videoOriginal: [Track] = []
 
+    enum BiliSource: String, CaseIterable {
+        case preferAudio, audioOnly, video
+
+        var title: String {
+            switch self {
+            case .preferAudio: return "优先纯音频"
+            case .audioOnly: return "仅纯音频"
+            case .video: return "官方视频"
+            }
+        }
+    }
+    enum BiliQuality: String, CaseIterable {
+        case best, standard, saving
+
+        var title: String {
+            switch self {
+            case .best: return "最高可用音质"
+            case .standard: return "标准音质"
+            case .saving: return "省流音质"
+            }
+        }
+    }
+
     enum VideoMode: String, CaseIterable {
         case ordered, shuffle, repeatOne
 
@@ -49,6 +72,17 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // Keep frequent time updates out of the library view hierarchy.
     @MainActor final class VideoProgress: ObservableObject {
+        let source: BiliSource
+        let quality: BiliQuality
+        let fallback: Bool
+        var usesAudio: Bool { source != .video && !fallback }
+
+        init(source: BiliSource = .preferAudio, quality: BiliQuality = .best, fallback: Bool = false) {
+            self.source = source
+            self.quality = quality
+            self.fallback = fallback
+        }
+
         enum State { case loading, playing, buffering, paused, ended, failed }
         @Published var state: State = .loading
         @Published var audio = VideoAudio(muted: false, volume: 1)!
@@ -347,9 +381,37 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let video { selectVideo(video.id, continuingWith: currentVideoAudio, requestPlay: true) }
     }
 
+    private var preferredSource: BiliSource {
+        preferences?.string(forKey: "biliSource").flatMap(BiliSource.init(rawValue:)) ?? .preferAudio
+    }
+
+    private var preferredQuality: BiliQuality {
+        preferences?.string(forKey: "biliQuality").flatMap(BiliQuality.init(rawValue:)) ?? .best
+    }
+
+    func audioUnavailable(session: UUID) {
+        guard videoSession == session, videoProgress.usesAudio, let video else { return }
+        // Never restart a paused or partially played track in the video player.
+        guard videoProgress.source == .preferAudio, preferredSource != .audioOnly,
+              startedSession != session, videoProgress.state != .paused else {
+            videoProgress.disconnect()
+            videoProgress.update(elapsed: 0, duration: 0)
+            videoProgress.state = .failed
+            return
+        }
+        let audio = currentVideoAudio
+        let requested = videoPlayRequested
+        resetVideoSession(fallback: true)
+        initialVideoAudio = audio
+        currentVideoAudio = audio
+        videoPlayRequested = requested
+        self.video = video
+    }
+
     private func switchVideo(to id: UUID, audio: VideoAudio?, manual: Bool) {
         guard let selected = videoRows.first(where: { $0.id == id }) else { return }
-        if let change = videoProgress.changeChapter, videoProgress.duration > 0,
+        if videoProgress.source == preferredSource, videoProgress.quality == preferredQuality,
+           let change = videoProgress.changeChapter, videoProgress.duration > 0,
            videoProgress.state != .failed, let link = video?.link,
            case let .video(target, start, end) = selected.source,
            let current = try? VideoImport.address(link.absoluteString), current.id != nil,
@@ -376,9 +438,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         video = selected
     }
 
-    private func resetVideoSession() {
+    private func resetVideoSession(fallback: Bool = false) {
         videoProgress.disconnect()
-        videoProgress = VideoProgress()
+        videoProgress = VideoProgress(source: preferredSource, quality: preferredQuality, fallback: fallback)
         initialVideoAudio = nil
         currentVideoAudio = nil
         videoPlayRequested = false
@@ -527,12 +589,67 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         var next = lists
         for i in next.indices {
             guard let j = next[i].tracks.firstIndex(where: { $0.id == id }) else { continue }
-            guard next[i].tracks[j].link == nil else { throw Lyrics.Failure.unavailable }
             next[i].tracks[j].lyrics = lyrics
             try commit(next)
             return
         }
         throw Lyrics.Failure.unavailable
+    }
+
+    func matchingLyrics(for track: Track) -> Lyrics? {
+        let artist = Lyrics.key(track.artist)
+        guard !["", "未知歌手", "本地音乐", "b站"].contains(artist) else { return nil }
+        let title = Lyrics.key(track.title)
+        var match: Lyrics?
+        for other in songs where other.id != track.id {
+            guard let lyrics = other.lyrics, Lyrics.key(other.title) == title,
+                  Lyrics.key(other.artist) == artist else { continue }
+            if let match, match != lyrics { return nil }
+            match = lyrics
+        }
+        return match
+    }
+
+    func matchLyrics(_ urls: [URL]) async throws -> Int {
+        var files: [Lyrics.File] = []
+        for url in urls {
+            try Task.checkCancellation()
+            if let file = try? await Lyrics.readFile(url) { files.append(file) }
+        }
+        try Task.checkCancellation()
+        // Resolve against the current library after all file reads. A title alone
+        // must be unique even if a different recording already has lyrics.
+        var index: [String: Set<UUID>] = [:]
+        for track in songs {
+            let title = Lyrics.key(track.title), artist = Lyrics.key(track.artist)
+            index[title, default: []].insert(track.id)
+            index[title + "-" + artist, default: []].insert(track.id)
+            index[artist + "-" + title, default: []].insert(track.id)
+        }
+        var matches: [UUID: [Lyrics]] = [:]
+        for file in files {
+            guard let candidates = index[file.matchKey] else { continue }
+            let ids = candidates.filter { id in
+                guard let track = tracksByID[id] else { return false }
+                if let title = file.title, title != Lyrics.key(track.title) { return false }
+                if let artist = file.artist, artist != Lyrics.key(track.artist) { return false }
+                return true
+            }
+            guard ids.count == 1, let id = ids.first else { continue }
+            matches[id, default: []].append(file.lyrics)
+        }
+        var next = lists
+        var count = 0
+        for i in next.indices {
+            for j in next[i].tracks.indices {
+                let track = next[i].tracks[j]
+                guard track.lyrics == nil, let found = matches[track.id], found.count == 1 else { continue }
+                next[i].tracks[j].lyrics = found[0]
+                count += 1
+            }
+        }
+        if count > 0 { try commit(next) }
+        return count
     }
 
     func update(_ track: Track, title: String, artist: String, link: String) throws {
@@ -705,7 +822,13 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func toggleMute() { setVolume(volume > 0 ? 0 : lastAudibleVolume) }
 
     func seekToLyric(_ line: Lyrics.Line, trackID: UUID) {
-        guard video == nil, current?.id == trackID, line.seconds >= 0, line.seconds < duration else { return }
+        guard line.seconds >= 0 else { return }
+        if let video {
+            guard video.id == trackID, line.seconds < videoProgress.duration else { return }
+            videoProgress.seek(to: line.seconds)
+            return
+        }
+        guard current?.id == trackID, line.seconds < duration else { return }
         seek(to: line.seconds)
     }
 

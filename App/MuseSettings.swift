@@ -8,6 +8,8 @@ struct MuseSettings: View {
     @AppStorage("videoAutoplay") private var autoplay = true
     @AppStorage("videoDanmaku") private var danmaku = false
     @AppStorage("videoContinuous") private var continuous = true
+    @AppStorage("biliSource") private var source = MusicLibrary.BiliSource.preferAudio
+    @AppStorage("biliQuality") private var quality = MusicLibrary.BiliQuality.best
     @AppStorage("animateArtwork") private var animateArtwork = true
     #if os(macOS)
     @AppStorage("notchAlwaysVisible") private var alwaysVisible = false
@@ -41,16 +43,24 @@ struct MuseSettings: View {
                 Section {
                     Toggle("预览时联网读取视频信息", isOn: $online)
                     Toggle("按简介时间戳分曲", isOn: $chapters).disabled(!online)
-                    Toggle("加载视频后尝试自动播放", isOn: $autoplay)
-                    Toggle("视频结束后自动连播", isOn: $continuous).disabled(!autoplay)
+                    Picker("播放来源", selection: $source) {
+                        ForEach(MusicLibrary.BiliSource.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    if source != .video {
+                        Picker("纯音频音质", selection: $quality) {
+                            ForEach(MusicLibrary.BiliQuality.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                    }
+                    Toggle("加载后尝试自动播放", isOn: $autoplay)
+                    Toggle("曲目结束后自动连播", isOn: $continuous).disabled(!autoplay)
                     Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
                         ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { mode in
                             Text(mode.title).tag(mode)
                         }
                     }
-                    Toggle("显示弹幕", isOn: $danmaku)
+                    Toggle("视频显示弹幕", isOn: $danmaku).disabled(source == .audioOnly)
                 } header: { Text("B 站") } footer: {
-                    Text("连播需要开启自动播放。分 P 播完或到达已知分曲终点时，按所选模式尝试切换。是否能自动开播取决于原站和系统。关闭联网预览不影响点播时联网。")
+                    Text("来源和音质在下次加载时生效。优先纯音频在开播前无法加载音轨时会转为视频。仅纯音频可避免视频流量。播放中断时可点重试。")
                 }
                 Section {
                     Toggle("记录最近播放", isOn: Binding(get: { library.historyEnabled }, set: library.setHistoryEnabled))
@@ -90,12 +100,13 @@ struct MuseSettings: View {
     private var privacy: some View {
         Form {
             Section("本机存储") {
-                Text("音频副本、封面、歌词、歌单和播放记录保存在本机。系统媒体控件可能显示本地曲目的标题与歌手。Muse 不设账号，也没有自建服务器或统计 SDK。")
+                Text("音频副本、封面、歌词、歌单和播放记录保存在本机。系统媒体控件可能显示本地音乐和 B 站纯音频的标题与歌手。Muse 不设账号，也没有自建服务器或统计 SDK。")
                 Text("删除本地歌曲不会删除原文件。自动备份保留上一版清单，导出的 JSON 未加密，包含收藏、链接和歌词。请只分享给可信设备。")
             }
             Section("联网范围") {
                 Text("联网预览会请求 b23.tv、api.bilibili.com 和 hdslb.com。手填目录和本地音频不随预览请求发送。")
-                Text("播放使用临时 WebKit 会话加载官方播放器及其资源，第三方可接收 IP 地址、视频编号与播放请求。打开原视频后适用浏览器或原站应用的隐私设置。")
+                Text("打开歌词面板时，缺少本地歌词的 B 站曲目会联网查询字幕。可在 B 站官方页面登录，退出 Muse 后清除登录状态。在线字幕仅在内存中显示。")
+                Text("纯音频通过 api.bilibili.com 查询独立音轨，向 bilivideo.com 请求音频片段。视频模式使用临时 WebKit 会话加载官方播放器。第三方可接收 IP 地址、视频编号与播放请求。")
             }
         }.formStyle(.grouped).navigationTitle("隐私与数据")
     }
@@ -104,7 +115,8 @@ struct MuseSettings: View {
         Form {
             Section("导入") { Text("右上角 ＋ 可导入 B 站链接或复制授权音频。核对目录和分 P 后再保存；无目录的视频可整段收藏。") }
             Section("本地音乐") { Text("点播放条的封面展开。通过歌曲信息导入 LRC，再点歌词气泡。暂停时点歌词可定位而不会出声。") }
-            Section("B 站视频") { Text("可在底部面板控制播放、暂停和进度。点视频队列按钮旁的播放模式可选顺序、随机或单曲循环。分 P 或带结束时间的分曲可尝试连播，未能自动切换时请点下一首。卡住时从视频队列重新加载。Muse 不下载视频或提取音频。") }
+            Section("B 站歌词") { Text("点播放条的引号气泡，Muse 会优先显示本地歌词，否则自动读取当前分 P 的独立字幕。需要登录时，登录后点「完成并重试」。画面内嵌文字需要另配歌词。") }
+            Section("B 站播放") { Text("可在底部面板控制播放、暂停和进度。点视频队列按钮旁的播放模式可选顺序、随机或单曲循环。分 P 或带结束时间的分曲可尝试连播，未能自动切换时请点下一首。卡住时从视频队列重新加载。纯音频按需读取可用的 AAC 音轨。选择「仅纯音频」和「省流音质」可减少流量。") }
             Section("备份") { Text("＋ → 备份与迁移。导出的清单不含音频，请另存原件。在另一台设备导入后，可为待关联曲目选择对应文件。") }
         }.formStyle(.grouped).navigationTitle("使用指南")
     }

@@ -1,10 +1,45 @@
 {
   "name": "muse-windows",
-  "version": "1.0.0",
+  "version": "1.0.0-rc.4",
   "private": true,
   "description": "Muse Windows desktop client",
   "main": "main.cjs",
-  "scripts": { "prepare-app": "node prepare.cjs", "start": "npm run prepare-app && electron .", "dist": "npm run prepare-app && electron-builder --win nsis portable" },
-  "devDependencies": { "electron": "^38.0.0", "electron-builder": "^26.0.0" },
-  "build": { "appId": "com.smileshy0104.muse", "productName": "Muse", "directories": { "output": "dist" }, "files": ["main.cjs", "preload.cjs", "renderer/**"], "win": { "target": ["nsis", "portable"], "artifactName": "Muse-Setup-${version}.${ext}" }, "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true } }
+  "scripts": {
+    "prepare-app": "node prepare.cjs",
+    "start": "npm run prepare-app && electron .",
+    "dist": "npm run prepare-app && electron-builder --win nsis portable --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.smileshy0104.muse",
+    "productName": "Muse",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "renderer/**"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "../App/Assets.xcassets/AppIcon.appiconset/icon_512x512.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Muse-${version}-Windows-${arch}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "Muse-${version}-Windows-${arch}-Portable.${ext}"
+    }
+  }
 }

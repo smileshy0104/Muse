@@ -52,8 +52,7 @@ struct SongInfo: View {
                             Text("备份不含音频。选择对应歌曲的授权文件，Muse 会复制一份并保留原收藏、封面与歌词。")
                         }
                     }
-                    if track.link == nil { lyricOptions(track) }
-                    else { Text("B 站视频由官方播放器控制，暂不支持同步歌词。").foregroundStyle(.secondary) }
+                    lyricOptions(track)
                 } else { Text("歌曲已从资料库移除。") }
             }
             .formStyle(.grouped).navigationTitle("歌曲信息")
@@ -97,6 +96,11 @@ struct SongInfo: View {
             if let lyrics = track.lyrics {
                 LabeledContent("同步歌词", value: "\(lyrics.lines.count) 个时间点")
                 if let first = lyrics.lines.first { Text(first.text).lineLimit(2).foregroundStyle(.secondary) }
+            } else if let match = library.matchingLyrics(for: track) {
+                Button("使用资料库中同歌名、同歌手的歌词", systemImage: "quote.bubble") {
+                    do { try library.setLyrics(match, for: track.id) }
+                    catch { failure = error.localizedDescription }
+                }.disabled(loading)
             }
             HStack {
                 if loading { ProgressView().controlSize(.small) }
@@ -105,7 +109,8 @@ struct SongInfo: View {
                 if track.lyrics != nil { Button("移除歌词", role: .destructive) { removing = true } }
             }.buttonStyle(.borderless).disabled(loading)
         } header: { Text("歌词") } footer: {
-            Text("选择有权使用的 LRC 或带时间戳的文本文件。歌词只保存在本机，播放时可从沉浸页查看。")
+            Text(track.link == nil ? "选择有权使用的 LRC 或带时间戳的文本文件。播放时可从沉浸页查看。"
+                 : "选择这首歌的 LRC 或带时间戳的文本文件。分曲以当前歌曲的起点为 0:00。")
         }
     }
 }
@@ -114,61 +119,76 @@ struct LyricsView: View {
     @ObservedObject var library: MusicLibrary
     let trackID: UUID
     let lyrics: Lyrics
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.1, paused: !library.playing)) { _ in
+            LyricLines(lyrics: lyrics, elapsed: library.elapsed, duration: library.duration) { line in
+                library.seekToLyric(line, trackID: trackID)
+            }
+        }
+    }
+}
+
+struct LyricLines: View {
+    let lyrics: Lyrics
+    let elapsed: Double
+    let duration: Double
+    var heading = "同步歌词"
+    let seek: (Lyrics.Line) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @MuseState private var follow = true
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.1, paused: !library.playing)) { _ in
-            let index = lyrics.activeIndex(at: library.elapsed)
-            let active = index.map { lyrics.lines[$0].id }
-            ScrollViewReader { reader in
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("同步歌词").font(.headline)
-                        Spacer()
-                        Button {
-                            follow.toggle()
+        let index = lyrics.activeIndex(at: elapsed)
+        let active = index.map { lyrics.lines[$0].id }
+        ScrollViewReader { reader in
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(heading).font(.headline).lineLimit(1)
+                    Spacer()
+                    Button {
+                        follow.toggle()
+                        if follow { center(active, reader: reader) }
+                    } label: {
+                        Label(follow ? "自动跟随" : "回到当前行", systemImage: follow ? "scope" : "arrow.uturn.backward")
+                            .font(.caption.bold()).padding(.horizontal, 10).frame(minHeight: 34)
+                            .background(.white.opacity(follow ? 0.14 : 0.26), in: Capsule())
+                    }.buttonStyle(.plain).accessibilityHint(follow ? "关闭后可自由滚动" : "开启自动滚动")
+                }
+                GeometryReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(lyrics.lines) { line in
+                                let selected = line.id == active
+                                Button {
+                                    seek(line)
+                                    follow = true
+                                    center(line.id, reader: reader)
+                                } label: {
+                                    Text(line.text).font(proxy.size.width > 340 ? .title.bold() : .title3.bold())
+                                        .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                                        .foregroundStyle(.white.opacity(selected ? 1 : 0.56))
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        .padding(.horizontal, 12).padding(.vertical, 4)
+                                        .background(.white.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 12))
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).id(line.id)
+                                    .disabled(line.seconds >= duration)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .accessibilityHint("跳转到这一行")
+                            }
+                        }.padding(.vertical, max(0, proxy.size.height / 2 - 26))
+                    }.scrollIndicators(.hidden)
+                        .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { gesture in
+                            if follow && abs(gesture.translation.height) > abs(gesture.translation.width) { follow = false }
+                        })
+                        .onChange(of: proxy.size) { _, _ in
                             if follow { center(active, reader: reader) }
-                        } label: {
-                            Label(follow ? "自动跟随" : "回到当前行", systemImage: follow ? "scope" : "arrow.uturn.backward")
-                                .font(.caption.bold()).padding(.horizontal, 10).frame(minHeight: 34)
-                                .background(.white.opacity(follow ? 0.14 : 0.26), in: Capsule())
-                        }.buttonStyle(.plain).accessibilityHint(follow ? "关闭后可自由滚动" : "开启自动滚动")
-                    }
-                    GeometryReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 8) {
-                                ForEach(lyrics.lines) { line in
-                                    let selected = line.id == active
-                                    Button {
-                                        library.seekToLyric(line, trackID: trackID)
-                                        follow = true
-                                        center(line.id, reader: reader)
-                                    } label: {
-                                        Text(line.text).font(proxy.size.width > 340 ? .title.bold() : .title3.bold())
-                                            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                                            .foregroundStyle(.white.opacity(selected ? 1 : 0.56))
-                                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                            .padding(.horizontal, 12).padding(.vertical, 4)
-                                            .background(.white.opacity(selected ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 12))
-                                            .contentShape(Rectangle())
-                                    }.buttonStyle(.plain).id(line.id)
-                                        .disabled(line.seconds >= library.duration)
-                                        .accessibilityAddTraits(selected ? .isSelected : [])
-                                        .accessibilityHint("跳转到这一行")
-                                }
-                            }.padding(.vertical, max(0, proxy.size.height / 2 - 26))
-                        }.scrollIndicators(.hidden)
-                            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { gesture in
-                                if follow && abs(gesture.translation.height) > abs(gesture.translation.width) { follow = false }
-                            })
-                            .onChange(of: proxy.size) { _, _ in
-                                if follow { center(active, reader: reader) }
+                        }
+                        .onChange(of: active, initial: true) { _, id in
+                            if follow && (id != nil || elapsed < (lyrics.lines.first?.seconds ?? 0)) {
+                                center(id, reader: reader)
                             }
-                            .onChange(of: active, initial: true) { _, id in
-                                if follow { center(id, reader: reader) }
-                            }
-                    }
+                        }
                 }
             }
         }
