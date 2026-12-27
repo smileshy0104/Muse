@@ -88,9 +88,8 @@ final class SystemPlayback: ObservableObject {
                 if let position { music.videoProgress.seek(to: position) }
             }
         }
-        let index = library.videoRows.firstIndex { $0.id == song.id } ?? 0
-        center.previousTrackCommand.isEnabled = index > 0
-        center.nextTrackCommand.isEnabled = index + 1 < library.videoRows.count
+        center.previousTrackCommand.isEnabled = library.videoNeighbor(forward: false) != nil
+        center.nextTrackCommand.isEnabled = library.videoNeighbor(forward: true) != nil
         publish(song, duration: progress.duration, elapsed: progress.elapsed, playing: progress.state == .playing)
     }
 

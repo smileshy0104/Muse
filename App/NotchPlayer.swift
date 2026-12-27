@@ -183,12 +183,12 @@ private struct NotchControls: View {
                             .frame(width: 32, height: 32)
                     }.accessibilityLabel(track.liked ? "取消喜欢" : "喜欢")
                 }
-                if let video = library.video, let index = library.videoRows.firstIndex(where: { $0.id == video.id }) {
+                if library.video != nil {
                     VideoSeekBar(progress: library.videoProgress, immersive: true).tint(.white)
                     HStack(spacing: 10) {
-                        videoButton(forward: false).disabled(index == 0)
+                        videoButton(forward: false).disabled(library.videoNeighbor(forward: false) == nil)
                         VideoPlayButton(progress: library.videoProgress, retry: library.reloadVideo)
-                        videoButton(forward: true).disabled(index + 1 >= library.videoRows.count)
+                        videoButton(forward: true).disabled(library.videoNeighbor(forward: true) == nil)
                         Spacer(minLength: 0)
                         VideoVolume(progress: library.videoProgress)
                     }.frame(height: 42)

@@ -49,8 +49,14 @@ import AVFoundation
         let previous = try await rotated.previousLibrary()
         try check(previous.playlists[0].cover == cover, "上一版仍引用的封面继续有效")
         let clean = MusicLibrary(folder: folder)
-        try check(clean.add(Playlist(name: "空歌单", tracks: [])) && !FileManager.default.fileExists(atPath: files[0].path),
-                  "重启后轮换上一版时清理失去引用的封面")
+        try check(clean.add(Playlist(name: "空歌单", tracks: [])), "重启后保存第二版")
+        let second = try await clean.previousLibrary(.second)
+        try check(second.playlists == previous.playlists, "两次修改前的备份仍保留封面")
+        try check(clean.add(Playlist(name: "第二个歌单", tracks: [])), "保存第三版")
+        let third = try await clean.previousLibrary(.third)
+        try check(third.playlists == previous.playlists && clean.localBackups.count == 3, "三次修改前仍能恢复封面")
+        try check(clean.add(Playlist(name: "第三个歌单", tracks: [])) && !FileManager.default.fileExists(atPath: files[0].path),
+                  "最后一份引用退出备份后清理封面")
         try check(clean.add(original), "再次导入封面")
         let current = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         try FileManager.default.removeItem(at: current[0])

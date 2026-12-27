@@ -53,10 +53,10 @@ struct VideoDock: View {
                 }
                 VideoSeekBar(progress: progress)
                 HStack(spacing: 1) {
-                    key("backward.fill", "上一首") { library.stepVideo(forward: false) }.disabled(index == 0)
+                    key("backward.fill", "上一首") { library.stepVideo(forward: false) }.disabled(library.videoNeighbor(forward: false) == nil)
                     VideoPlayButton(progress: progress, retry: library.reloadVideo)
-                    key("forward.fill", "下一首") { library.stepVideo(forward: true) }.disabled(index + 1 >= rows.count)
-                    key("list.bullet", "视频队列") { showingQueue = true }
+                    key("forward.fill", "下一首") { library.stepVideo(forward: true) }.disabled(library.videoNeighbor(forward: true) == nil)
+                    key("list.bullet", library.mixedVideo ? "混合队列" : "视频队列") { showingQueue = true }
                     modeMenu(compact: width < 750)
                     Spacer(minLength: 0)
                     if progress.usesAudio && width >= 680 && !phoneLayout {
@@ -78,7 +78,7 @@ struct VideoDock: View {
                             Label((repeating ? "再次播放 · " : "下一首 · ") + next.title,
                                   systemImage: repeating ? "repeat.1" : "forward.end.fill")
                                 .lineLimit(1).font(.callout)
-                        }.buttonStyle(.borderless).help(repeating ? "从头播放当前曲目" : "切换至下一首视频")
+                        }.buttonStyle(.borderless).help(repeating ? "从头播放当前曲目" : "切换至下一首")
                     } else {
                         Text("已到队列末尾")
                             .font(.caption).foregroundStyle(.secondary)
@@ -106,10 +106,10 @@ struct VideoDock: View {
                             if item.id == track.id { Image(systemName: "waveform").foregroundStyle(.tint) }
                             Text(item.title).lineLimit(1)
                             Spacer()
-                            Text(item.positionLabel ?? "").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(item.link == nil ? "本地" : item.positionLabel ?? "B 站").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }.contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                }.navigationTitle("视频队列 · " + (autoplay && continuous ? library.videoMode.title : "手动切换"))
+                }.navigationTitle((library.mixedVideo ? "混合队列 · " : "视频队列 · ") + (autoplay && continuous ? library.activeVideoMode.title : "手动切换"))
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("重新加载当前曲目") { showingQueue = false; library.reloadVideo() }
@@ -124,9 +124,9 @@ struct VideoDock: View {
     }
 
     private func modeMenu(compact: Bool) -> some View {
-        let mode = library.videoMode
+        let mode = library.activeVideoMode
         return Menu {
-            Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
+            Picker("播放模式", selection: Binding(get: { library.activeVideoMode }, set: library.setVideoMode)) {
                 ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { option in
                     Label(option.title, systemImage: option.symbol).tag(option)
                 }
@@ -196,10 +196,10 @@ private struct VideoLyrics: View {
                 VideoSeekBar(progress: progress, immersive: true)
                 HStack(spacing: 32) {
                     Button { library.stepVideo(forward: false) } label: { Image(systemName: "backward.fill") }
-                        .disabled(track.id == library.videoRows.first?.id).accessibilityLabel("上一首")
+                        .disabled(library.videoNeighbor(forward: false) == nil).accessibilityLabel("上一首")
                     VideoPlayButton(progress: progress, retry: library.reloadVideo)
                     Button { library.stepVideo(forward: true) } label: { Image(systemName: "forward.fill") }
-                        .disabled(track.id == library.videoRows.last?.id).accessibilityLabel("下一首")
+                        .disabled(library.videoNeighbor(forward: true) == nil).accessibilityLabel("下一首")
                 }.font(.title2)
             }
             .buttonStyle(.plain).padding(22)

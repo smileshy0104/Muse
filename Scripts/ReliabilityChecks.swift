@@ -95,6 +95,16 @@ import Combine
         try check(preview.playlists == saved && library.lists[0].name == "已改名", "自动备份滚动一版且预览不修改主库")
         try library.merge(preview, previewedAgainst: library.lists, preferIncoming: true)
         try check(library.lists == saved, "可从上一版找回改名前的名称")
+        let versions = try library.localBackups.map { try Data(contentsOf: folder.appending(path: $0.rawValue)) }
+        let blocked = folder.appending(path: "blocked")
+        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+        do {
+            try LibraryArchive.Backup.save(initial, replacing: Data(contentsOf: index), to: blocked)
+            throw Failure.failed("写入目录应失败")
+        } catch is CocoaError {
+            let after = try library.localBackups.map { try Data(contentsOf: folder.appending(path: $0.rawValue)) }
+            try check(versions.count == 3 && after == versions, "主清单写入失败时完整回滚三个备份")
+        }
         let broken = Data("invalid primary".utf8)
         try broken.write(to: index, options: .atomic)
         let damaged = MusicLibrary(folder: folder)
@@ -234,6 +244,8 @@ import Combine
         let mixed = PlaybackQueue.Snapshot(order: [missing.id, video.id, rows[0].id, rows[0].id], original: [rows[0].id], selected: missing.id, shuffled: true, mode: .all)
         filtered.restore(mixed, available: [missing.id: missing, video.id: video, rows[0].id: rows[0]], files: [name])
         try check(filtered.tracks == [rows[0]] && filtered.current == rows[0], "恢复过滤失效引用、视频和重复 ID")
+        filtered.restore(mixed, available: [video.id: video, rows[0].id: rows[0]], files: [name], includeOnline: true)
+        try check(filtered.tracks == [video, rows[0]] && filtered.current == rows[0], "混合队列保留在线位置，重启只选中本地音乐")
         let file = folder.appending(path: "playback-v1.json")
         let state = try Data(contentsOf: file)
         try check(!String(decoding: state, as: UTF8.self).contains(name), "续播记录不保存音频路径")

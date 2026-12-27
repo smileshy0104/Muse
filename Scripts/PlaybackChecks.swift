@@ -136,6 +136,45 @@ import AVFoundation
         library.toggleMute()
         try check(library.volume == 0.35, "恢复静音前音量")
         if CommandLine.arguments.contains("--no-output") { return }
+        let suite = "MuseMixed-" + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set(true, forKey: "mixedPlayback")
+        let mixed = MusicLibrary(folder: folder, preferences: preferences)
+        mixed.setVolume(0.25)
+        mixed.openVideo(video, in: list.tracks)
+        mixed.setVideoMode(.shuffle)
+        try check(mixed.video == video && mixed.videoRows.first == video && mixed.queue.shuffled,
+                  "混合随机队列保留正在播放的在线曲目")
+        mixed.setVideoMode(.ordered)
+        mixed.enqueueNext(c)
+        try check(mixed.nextVideo == c && mixed.videoNeighbor(forward: false) == a, "混合队列支持下一首优先和返回上一首")
+        mixed.closeVideo()
+        try check(mixed.current == a && !mixed.playing && mixed.video == nil, "关闭混合队列的在线面板后本地保持暂停")
+        mixed.play(a, in: list.tracks)
+        mixed.seek(to: 1.4)
+        try await waitFor { mixed.video == video }
+        try check(mixed.mixedVideo && !mixed.playing && mixed.nextVideo == b && mixed.videoRows == list.tracks,
+                  "本地自然结束后保留混合队列并切到在线曲目")
+        let session = mixed.videoSession
+        mixed.videoStarted(video, session: session)
+        mixed.videoEnded(session: session, continuous: true)
+        try check(mixed.playing && mixed.current == b && mixed.video == nil && mixed.volume == 0.25,
+                  "在线曲目结束后切回本地并保留音量")
+        mixed.videoEnded(session: session, continuous: true)
+        try check(mixed.current == b, "过期在线事件不能跳过本地曲目")
+        mixed.openVideo(video, in: list.tracks)
+        mixed.setSleepTimer(.endOfTrack)
+        mixed.videoStarted(video)
+        mixed.videoEnded(session: mixed.videoSession, continuous: true)
+        try check(mixed.video == video && mixed.sleepTimer == nil, "本曲结束定时优先于混合连播")
+        mixed.stepVideo(forward: false)
+        try check(mixed.playing && mixed.current == a, "在线曲目可以回到本地上一首")
+        preferences.set(false, forKey: "videoContinuous")
+        mixed.seek(to: 1.4)
+        try await waitFor { !mixed.playing }
+        try check(mixed.video == nil && !mixed.playing, "关闭连播后不自动加载在线曲目")
+        mixed.pause()
         let missing = Track(title: "文件丢失", artist: "", source: .file(UUID().uuidString + ".wav"))
         library.play(missing, in: [missing, a])
         try await waitFor { library.playing }

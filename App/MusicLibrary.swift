@@ -11,7 +11,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var queue = PlaybackQueue()
     @Published private(set) var recentTrackIDs: [UUID] = []
     @Published private(set) var video: Track?
-    @Published private(set) var videoRows: [Track] = []
+    @Published private var onlineRows: [Track] = []
+    var mixedVideo: Bool { video != nil && queue.includesOnline && queue.currentID == video?.id }
+    var videoRows: [Track] { mixedVideo ? queue.tracks : onlineRows }
+    var mixedPlayback: Bool { preferences?.bool(forKey: "mixedPlayback") == true }
+    private var lastLocalID: UUID?
     @Published private(set) var videoMode: VideoMode = .ordered
     private var videoOriginal: [Track] = []
 
@@ -148,14 +152,16 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var problem: String?
     private var player: AVAudioPlayer?
     private var lastAudibleVolume: Float = 1
-    var current: Track? { queue.current }
+    var current: Track? { queue.current.flatMap { $0.link == nil ? $0 : nil } }
     var elapsed: TimeInterval { player?.currentTime ?? 0 }
     var duration: TimeInterval { player?.duration ?? 0 }
     private(set) var readOnly = false
     private var lastGoodIndex: Data?
     private let artwork: LibraryArtwork
-    private var previousIndex: URL { folder.appending(path: "library-previous.json") }
-    var hasLocalBackup: Bool { FileManager.default.fileExists(atPath: previousIndex.path) }
+    var localBackups: [LibraryArchive.Backup] {
+        LibraryArchive.Backup.allCases.filter { FileManager.default.fileExists(atPath: folder.appending(path: $0.rawValue).path) }
+    }
+    var hasLocalBackup: Bool { !localBackups.isEmpty }
     private var playbackIndex: URL { folder.appending(path: "playback-v1.json") }
     private struct PlaybackState: Codable, Equatable {
         let queue: PlaybackQueue.Snapshot
@@ -319,7 +325,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
               saved.seconds.isFinite, saved.seconds >= 0,
               (0...1).contains(saved.volume), saved.lastAudibleVolume > 0, saved.lastAudibleVolume <= 1 else { return }
         let files = try? Set(FileManager.default.contentsOfDirectory(atPath: folder.path))
-        queue.restore(saved.queue, available: tracksByID, files: files)
+        queue.restore(saved.queue, available: tracksByID, files: files, includeOnline: mixedPlayback)
         lastCheckpoint = saved
         guard let song = current else { return }
         volume = saved.volume
@@ -329,7 +335,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func checkpoint() {
-        guard restoreEnabled, !readOnly else { return }
+        guard restoreEnabled, !readOnly, queue.current?.link == nil else { return }
         do {
             if let snapshot = queue.snapshot {
                 let saved = PlaybackState(queue: snapshot, seconds: elapsed, volume: volume, lastAudibleVolume: lastAudibleVolume)
@@ -387,9 +393,20 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func clearRecent() { saveRecent([]); saveCounts([:]) }
 
     func openVideo(_ track: Track, in items: [Track], mode: VideoMode? = nil) {
+        guard let selected = items.first(where: { $0.id == track.id && $0.link != nil }) else { return }
+        if mixedPlayback, items.contains(where: { $0.managedFilename != nil }) {
+            pause()
+            lastLocalID = current?.id
+            let order = mode ?? videoMode
+            queue.start(items, at: track.id, shuffle: order == .shuffle, includeOnline: true)
+            queue.repeatMode = order == .repeatOne ? .one : .off
+            stopPlayer()
+            beginOnline(selected, audio: VideoAudio(muted: volume == 0, volume: Double(volume)), requestPlay: false)
+            return
+        }
         var seen = Set<UUID>()
         let rows = items.filter { $0.link != nil && seen.insert($0.id).inserted }
-        guard let selected = rows.first(where: { $0.id == track.id }) else { return }
+        if mixedVideo { closeVideo() }
         pause()
         if let mode { setVideoMode(mode) }
         videoOriginal = rows
@@ -402,17 +419,27 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func arrangeVideos(around selected: Track) {
-        videoRows = videoMode == .shuffle
+        onlineRows = videoMode == .shuffle
             ? [selected] + videoOriginal.filter { $0.id != selected.id }.shuffled()
             : videoOriginal
     }
 
+    var activeVideoMode: VideoMode {
+        guard mixedVideo else { return videoMode }
+        if queue.repeatMode == .one { return .repeatOne }
+        return queue.shuffled ? .shuffle : .ordered
+    }
+
     func setVideoMode(_ mode: VideoMode) {
+        if mixedVideo {
+            if queue.shuffled != (mode == .shuffle) { queue.toggleShuffle() }
+            queue.repeatMode = mode == .repeatOne ? .one : .off
+        }
         guard mode != videoMode else { return }
         videoMode = mode
         preferences?.set(mode.rawValue, forKey: "videoMode")
         // Changing order must not replace the playing WebView or its session.
-        if let video { arrangeVideos(around: video) }
+        if let video, !mixedVideo { arrangeVideos(around: video) }
     }
 
     func videoAudioChanged(_ audio: VideoAudio, session: UUID) {
@@ -421,11 +448,15 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if videoProgress.audio != audio { videoProgress.audio = audio }
     }
 
-    func stepVideo(forward: Bool) {
-        guard let id = video?.id, let index = videoRows.firstIndex(where: { $0.id == id }) else { return }
+    func videoNeighbor(forward: Bool) -> Track? {
+        if mixedVideo { return queue.neighbor(forward: forward) }
+        guard let id = video?.id, let index = onlineRows.firstIndex(where: { $0.id == id }) else { return nil }
         let target = index + (forward ? 1 : -1)
-        guard videoRows.indices.contains(target) else { return }
-        playVideo(videoRows[target].id)
+        return onlineRows.indices.contains(target) ? onlineRows[target] : nil
+    }
+
+    func stepVideo(forward: Bool) {
+        if let target = videoNeighbor(forward: forward) { playVideo(target.id) }
     }
 
     func playVideo(_ id: UUID) {
@@ -469,6 +500,15 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func switchVideo(to id: UUID, audio: VideoAudio?, manual: Bool) {
         guard let selected = videoRows.first(where: { $0.id == id }) else { return }
+        if mixedVideo {
+            queue.select(id)
+            if selected.link == nil {
+                if let audio { setVolume(audio.startsMuted ? 0 : Float(audio.volume)) }
+                closeVideo()
+                load(selected)
+                return
+            }
+        }
         if videoProgress.source == preferredSource, videoProgress.quality == preferredQuality,
            let change = videoProgress.changeChapter, videoProgress.duration > 0,
            videoProgress.state != .failed, let link = video?.link,
@@ -485,12 +525,17 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             video = selected
             change(start, end, videoSession)
         } else {
-            selectVideo(id, continuingWith: audio, requestPlay: manual)
+            beginOnline(selected, audio: audio, requestPlay: manual)
         }
     }
 
     func selectVideo(_ id: UUID, continuingWith audio: VideoAudio? = nil, requestPlay: Bool = false) {
-        guard let selected = videoRows.first(where: { $0.id == id }) else { return }
+        guard let selected = videoRows.first(where: { $0.id == id }), selected.link != nil else { return }
+        if mixedVideo { queue.select(id) }
+        beginOnline(selected, audio: audio, requestPlay: requestPlay)
+    }
+
+    private func beginOnline(_ selected: Track, audio: VideoAudio? = nil, requestPlay: Bool) {
         resetVideoSession()
         initialVideoAudio = audio
         currentVideoAudio = audio
@@ -509,10 +554,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     var nextVideo: Track? {
         guard let video else { return nil }
+        if mixedVideo { return queue.neighbor(forward: true, automatic: true) }
         if videoMode == .repeatOne { return video }
-        guard let index = videoRows.firstIndex(where: { $0.id == video.id }),
-              videoRows.indices.contains(index + 1) else { return nil }
-        return videoRows[index + 1]
+        return videoNeighbor(forward: true)
     }
 
     func videoStarted(_ track: Track, session: UUID? = nil) {
@@ -537,15 +581,21 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func closeVideo() {
         resetVideoSession()
         video = nil
-        videoRows = []
+        onlineRows = []
         videoOriginal = []
+        if queue.current?.link != nil {
+            let local = queue.tracks.filter { $0.managedFilename != nil }
+            if let previous = local.first(where: { $0.id == lastLocalID }) ?? local.first {
+                queue.select(previous.id)
+                load(previous, autoplay: false)
+            } else { queue = PlaybackQueue() }
+        }
     }
 
     private func commit(_ next: [Playlist]) throws {
         if readOnly { throw CocoaError(.fileWriteNoPermission) }
         try artwork.save(next, rotatingBackup: lastGoodIndex != nil) { bytes in
-            if let lastGoodIndex { try lastGoodIndex.write(to: previousIndex, options: .atomic) }
-            try bytes.write(to: index, options: .atomic)
+            try LibraryArchive.Backup.save(bytes, replacing: lastGoodIndex, to: index)
             lastGoodIndex = bytes
         }
         lists = next
@@ -558,7 +608,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                     resetVideoSession()
                 }
                 video = updated
-                videoRows = videoRows.compactMap { tracksByID[$0.id] }
+                onlineRows = onlineRows.compactMap { tracksByID[$0.id] }
                 videoOriginal = videoOriginal.compactMap { tracksByID[$0.id] }
             } else { closeVideo() }
         }
@@ -568,20 +618,23 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         queue.reconcile(songs)
         if previous != queue.currentID {
             stopPlayer()
-            if let current { load(current, autoplay: wasPlaying) }
+            if let selected = queue.current {
+                if selected.link == nil || (wasPlaying && onlineAutoplayAllowed) { load(selected, autoplay: wasPlaying) }
+                else { closeVideo() }
+            }
         }
         if count != queue.tracks.count || previous != queue.currentID { checkpoint() }
     }
 
-    func previousLibrary() async throws -> LibraryArchive {
-        try await LibraryArchive.localBackup(in: folder)
+    func previousLibrary(_ version: LibraryArchive.Backup = .previous) async throws -> LibraryArchive {
+        try await LibraryArchive.localBackup(in: folder, version: version)
     }
 
     // A broken primary index stays read-only until the user explicitly confirms
     // recovery. Preserve the damaged bytes separately before replacing it.
-    func recoverPrevious(_ preview: LibraryArchive) async throws {
+    func recoverPrevious(_ preview: LibraryArchive, version: LibraryArchive.Backup = .previous) async throws {
         guard readOnly else { throw LibraryArchive.Failure.stale }
-        let backup = try await previousLibrary()
+        let backup = try await previousLibrary(version)
         guard readOnly, preview.playlists == backup.playlists else { throw LibraryArchive.Failure.stale }
         try recoverLibrary(from: backup)
     }
@@ -1023,7 +1076,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func play(_ track: Track, in items: [Track], shuffle: Bool = false) {
         guard track.managedFilename != nil else { return }
         var next = queue
-        next.start(items, at: track.id, shuffle: shuffle)
+        next.start(items, at: track.id, shuffle: shuffle, includeOnline: mixedPlayback)
         guard next.currentID == track.id else { return }
         queue = next
         load(track)
@@ -1031,6 +1084,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func choose(_ track: Track) {
         guard queue.tracks.contains(where: { $0.id == track.id }) else { return }
+        if mixedVideo { playVideo(track.id); return }
+        if let current { lastLocalID = current.id }
         queue.select(track.id)
         load(track)
     }
@@ -1040,7 +1095,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func enqueueNext(_ track: Track) {
-        if current == nil { play(track, in: [track]) }
+        if queue.currentID == nil { play(track, in: [track]) }
         else { queue.playNext(track); checkpoint() }
     }
 
@@ -1106,16 +1161,22 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         scheduleCheckpoints()
     }
 
+    private var onlineAutoplayAllowed: Bool {
+        preferences?.object(forKey: "videoAutoplay") as? Bool != false &&
+        preferences?.object(forKey: "videoContinuous") as? Bool != false
+    }
+
     private var failedPlaybackIDs = Set<UUID>()
     private var skipTask: Task<Void, Never>?
 
     private func skipUnavailable(_ track: Track) {
         stopPlayer()
         failedPlaybackIDs.insert(track.id)
-        if sleepTimer != .endOfTrack, let next = queue.neighbor(forward: true), !failedPlaybackIDs.contains(next.id) {
+        if sleepTimer != .endOfTrack, let next = queue.neighbor(forward: true),
+           next.link == nil || onlineAutoplayAllowed, !failedPlaybackIDs.contains(next.id) {
             queue.select(next.id)
             skipTask = Task { @MainActor [weak self] in
-                guard !Task.isCancelled, let self, self.current?.id == next.id, self.player == nil, self.failedPlaybackIDs.contains(track.id) else { return }
+                guard !Task.isCancelled, let self, self.queue.currentID == next.id, self.player == nil, self.failedPlaybackIDs.contains(track.id) else { return }
                 self.load(next, recovering: true)
             }
         } else {
@@ -1127,6 +1188,12 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private func load(_ track: Track, autoplay: Bool = true, recovering: Bool = false) {
         if !recovering { skipTask?.cancel(); failedPlaybackIDs.removeAll() }
         stopPlayer()
+        if track.link != nil {
+            let audio = VideoAudio(muted: volume == 0, volume: Double(volume))
+            beginOnline(track, audio: audio, requestPlay: true)
+            return
+        }
+        if video != nil { closeVideo() }
         guard let name = track.managedFilename else { return }
         do {
             let audio = try AVAudioPlayer(contentsOf: folder.appending(path: name))
@@ -1194,7 +1261,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             guard let self, self.player === audio, self.playing else { return }
             self.playing = false
             if !flag, let current = self.current { self.skipUnavailable(current); return }
-            if !self.stopAfterTrack(), let next = self.queue.neighbor(forward: true, automatic: true) {
+            if !self.stopAfterTrack(), let next = self.queue.neighbor(forward: true, automatic: true),
+               next.link == nil || self.onlineAutoplayAllowed {
                 self.choose(next)
             } else {
                 self.countedPlayback = false

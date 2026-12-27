@@ -63,6 +63,57 @@ test('相同内容移动路径可更新原曲目，同名不同内容保留，�
   assert.equal(library.planAudioImport([legacy], [samePath]).duplicates, 1);
 });
 
+test('同路径更新和同名冲突不依赖扫描顺序，恢复后优先按内容匹配', () => {
+  const track = { id: 0, kind: '本地', artist: '甲', title: '雨', url: 'file:///D:/rain.wav', digest: 'a'.repeat(64) };
+  const changed = { url: track.url, title: '雨', digest: 'b'.repeat(64) };
+  const other = { url: 'file:///E:/rain.wav', title: '雨', digest: 'c'.repeat(64) };
+  const update = library.planAudioImport([track], [changed]);
+  assert.equal(update.replacements[0].original, track);
+  assert.equal(update.duplicates, 0);
+  const pending = { ...track, url: '', digest: undefined };
+  for (const files of [[changed, other], [other, changed]]) {
+    const conflict = library.planAudioImport([pending], files);
+    assert.equal(conflict.ambiguous, 2);
+    assert.equal(conflict.candidates.length, 2);
+    assert.equal(conflict.replacements.length, 0);
+  }
+  const pair = library.planAudioImport([pending, { ...pending, id: 1 }], [other]);
+  assert.equal(pair.ambiguous, 1);
+  assert.equal(pair.replacements.length, 0);
+  const backup = library.exportLibrary({ ...state, tracks: [track], mixes: [{ name: '歌单', ids: [0] }] });
+  const restored = mergeArchive(state, backup, () => false).next;
+  assert.equal(restored.tracks[0].digest, track.digest);
+  const renamed = { ...other, title: '重命名', digest: track.digest };
+  const plan = library.planAudioImport(restored.tracks, [changed, renamed]);
+  assert.equal(plan.replacements.length, 1);
+  assert.equal(plan.replacements[0].file, renamed);
+  assert.equal(plan.candidates[0], changed);
+});
+
+test('保留三次修改，回退前保存当前库，写入失败回滚所有备份', () => {
+  const { entries, key, store, storage, open } = fixture();
+  for (let pos = 1; pos <= 5; pos++) assert.ok(store.persist({ ...state, pos }));
+  const backups = store.backupOptions();
+  assert.equal(backups.length, 3);
+  assert.equal(store.recover(null, 2, backups[0].revision), false);
+  assert.ok(store.recover(null, 2, backups[2].revision));
+  assert.equal(open().restore().pos, 2);
+  assert.equal(JSON.parse(entries.get(key + '-previous')).pos, 5);
+  const initial = new Map(entries);
+  const write = storage.setItem;
+  storage.setItem = (name, value) => {
+    if (name === key) throw Error('Full');
+    write(name, value);
+  };
+  assert.equal(store.persist(state), false);
+  assert.deepEqual(entries, initial);
+  storage.setItem = write;
+  entries.set(key + '-previous', 'broken');
+  assert.equal(store.backupOptions().length, 2);
+  assert.ok(store.recover(null, 1));
+  assert.equal(open().restore().pos, 4);
+});
+
 test('损坏主库时阻止自动写入，恢复上一版后保留损坏原件', () => {
   const { store, entries, open, key } = fixture();
   assert.ok(store.persist({ ...state, pos: 27 }));
@@ -138,6 +189,11 @@ test('文件夹递归扫描、特殊字符、相同内容、部分失败和取�
   assert.equal(result.failures.length, 1);
   assert.equal(result.files[0].digest, result.files[1].digest);
   assert.ok(result.files.some(file => file.url.includes('%231%25')));
+  const second = await scanAudio([root], abort.signal, () => {});
+  assert.deepEqual(second.files, result.files);
+  fs.writeFileSync(path.join(folder, 'Song 2.wav'), 'updated');
+  const updated = await scanAudio([root], abort.signal, () => {});
+  assert.notEqual(updated.files[0].digest, updated.files[1].digest);
   const cancelled = await scanAudio([root], abort.signal, () => abort.abort());
   assert.equal(cancelled.files.length, 0);
 });

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A snapshot of the local rows visible at the time playback started.
+/// A snapshot of the playable rows visible at the time playback started.
 /// Selection is by ID so edits, shuffling and removing earlier rows cannot move it.
 struct PlaybackQueue {
     enum RepeatMode: String, CaseIterable, Codable {
@@ -10,17 +10,21 @@ struct PlaybackQueue {
     private(set) var tracks: [Track] = []
     private(set) var currentID: UUID?
     private(set) var shuffled = false
+    private(set) var includesOnline = false
     var repeatMode: RepeatMode = .off
 
     var index: Int? { tracks.firstIndex { $0.id == currentID } }
     var current: Track? { index.map { tracks[$0] } }
 
-    mutating func start(_ items: [Track], at id: UUID, shuffle: Bool) {
+    mutating func start(_ items: [Track], at id: UUID, shuffle: Bool, includeOnline: Bool = false) {
         var seen = Set<UUID>()
-        let local = items.filter { $0.managedFilename != nil && seen.insert($0.id).inserted }
-        guard local.contains(where: { $0.id == id }) else { return }
-        original = local
-        tracks = local
+        let playable = items.filter {
+            ($0.managedFilename != nil || (includeOnline && $0.link != nil)) && seen.insert($0.id).inserted
+        }
+        guard playable.contains(where: { $0.id == id }) else { return }
+        includesOnline = includeOnline
+        original = playable
+        tracks = playable
         currentID = id
         shuffled = false
         if shuffle { toggleShuffle() }
@@ -46,7 +50,8 @@ struct PlaybackQueue {
     }
 
     mutating func playNext(_ track: Track) {
-        guard track.managedFilename != nil, let currentID, currentID != track.id else { return }
+        guard track.managedFilename != nil || (includesOnline && track.link != nil),
+              let currentID, currentID != track.id else { return }
         func insert(in rows: inout [Track]) {
             rows.removeAll { $0.id == track.id }
             if let i = rows.firstIndex(where: { $0.id == currentID }) { rows.insert(track, at: i + 1) }
@@ -82,15 +87,20 @@ struct PlaybackQueue {
                         selected: currentID, shuffled: shuffled, mode: repeatMode)
     }
 
-    mutating func restore(_ state: Snapshot, available: [UUID: Track], files: Set<String>? = nil) {
+    mutating func restore(_ state: Snapshot, available: [UUID: Track], files: Set<String>? = nil, includeOnline: Bool = false) {
+        includesOnline = includeOnline
         var seen = Set<UUID>()
         let valid = state.order.compactMap { id -> Track? in
-            guard let song = available[id], let name = song.managedFilename,
-                  files?.contains(name) != false, seen.insert(id).inserted else { return nil }
-            return song
+            guard let song = available[id] else { return nil }
+            if let name = song.managedFilename {
+                guard files?.contains(name) != false else { return nil }
+            } else if !includeOnline || song.link == nil { return nil }
+            return seen.insert(id).inserted ? song : nil
         }
+        let local = valid.filter { $0.managedFilename != nil }
+        guard !local.isEmpty else { self = PlaybackQueue(); return }
         tracks = valid
-        currentID = seen.contains(state.selected) ? state.selected : valid.first?.id
+        currentID = local.first { $0.id == state.selected }?.id ?? local.first?.id
         repeatMode = state.mode
         shuffled = state.shuffled && !valid.isEmpty
         if shuffled {
@@ -102,7 +112,8 @@ struct PlaybackQueue {
     /// Refresh from the library without silently appending new imports.
     mutating func reconcile(_ library: [Track]) {
         guard let oldIndex = index else { return }
-        let available = Dictionary(library.filter { $0.managedFilename != nil }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let playable = library.filter { $0.managedFilename != nil || (includesOnline && $0.link != nil) }
+        let available = Dictionary(playable.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let following = tracks[oldIndex...].first { available[$0.id] != nil }
         tracks = tracks.compactMap { available[$0.id] }
         original = original.compactMap { available[$0.id] }

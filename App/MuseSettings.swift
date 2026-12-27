@@ -11,6 +11,7 @@ struct MuseSettings: View {
     @AppStorage("videoContinuous") private var continuous = true
     @AppStorage("biliSource") private var source = MusicLibrary.BiliSource.preferAudio
     @AppStorage("biliQuality") private var quality = MusicLibrary.BiliQuality.best
+    @AppStorage("mixedPlayback") private var mixedPlayback = false
     @AppStorage("animateArtwork") private var animateArtwork = true
     #if os(macOS)
     @MuseState private var choosingFolder = false
@@ -38,6 +39,11 @@ struct MuseSettings: View {
                         do { try library.setRestoreEnabled(value) }
                         catch { failure = error.localizedDescription }
                     }))
+                    Toggle("本地音乐与 B 站混合连播", isOn: $mixedPlayback)
+                    if mixedPlayback {
+                        Text("下次选歌时按列表顺序混合排队。播放 B 站曲目需要联网，自动切换受 B 站自动播放和连播设置控制。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Toggle("沉浸页动态背景", isOn: $animateArtwork)
                     #if os(macOS)
                     Toggle("刘海两侧常驻封面和播放状态", isOn: $alwaysVisible)
@@ -63,7 +69,7 @@ struct MuseSettings: View {
                     }
                     Toggle("加载后尝试自动播放", isOn: $autoplay)
                     Toggle("曲目结束后自动连播", isOn: $continuous).disabled(!autoplay)
-                    Picker("播放模式", selection: Binding(get: { library.videoMode }, set: library.setVideoMode)) {
+                    Picker("播放模式", selection: Binding(get: { library.activeVideoMode }, set: library.setVideoMode)) {
                         ForEach(MusicLibrary.VideoMode.allCases, id: \.self) { mode in
                             Text(mode.title).tag(mode)
                         }
@@ -143,7 +149,7 @@ struct MuseSettings: View {
         Form {
             Section("本机存储") {
                 Text("音频副本、封面、歌词、歌单和播放记录保存在本机。系统媒体控件可能显示本地音乐和 B 站纯音频的标题与歌手。Muse 不设账号，也没有自建服务器或统计 SDK。")
-                Text("删除本地歌曲不会删除原文件。自动备份保留上一版清单，导出的 JSON 未加密，包含收藏、链接和歌词。请只分享给可信设备。")
+                Text("删除本地歌曲不会删除原文件。自动备份最多保留最近 3 版清单，导出的 JSON 未加密，包含收藏、链接和歌词。请只分享给可信设备。")
             }
             Section("联网范围") {
                 Text("联网预览会请求 b23.tv、api.bilibili.com 和 hdslb.com。手填目录和本地音频不随预览请求发送。")

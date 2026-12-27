@@ -23,6 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: node Scripts/release-check.cjs
       - run: node --test Scripts/WindowsChecks.cjs
       - run: node Windows/prepare.cjs
       - run: node --check Windows/windows-runtime.js

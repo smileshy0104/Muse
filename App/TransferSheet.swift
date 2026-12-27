@@ -26,7 +26,7 @@ struct TransferSheet: View {
     @MuseState private var archive: LibraryArchive?
     @MuseState private var snapshot: [Playlist] = []
     @MuseState private var preferIncoming = false
-    @MuseState private var localBackup = false
+    @MuseState private var localBackup: LibraryArchive.Backup?
     @MuseState private var failure: String?
     @MuseState private var message: String?
 
@@ -57,10 +57,13 @@ struct TransferSheet: View {
                     if playlistID == nil {
                         if library.hasLocalBackup {
                             Section {
-                                Button("预览上一版资料库", systemImage: "clock.arrow.circlepath") { loadPrevious() }
-                                    .disabled(busy)
+                                ForEach(library.localBackups, id: \.self) { version in
+                                    Button("预览" + version.title + "资料库", systemImage: "clock.arrow.circlepath") {
+                                        loadPrevious(version)
+                                    }.disabled(busy)
+                                }
                             } header: { Text("本机自动备份") } footer: {
-                                Text("保留上次修改之前的清单，不复制音频。已删除的音频需要重新关联。")
+                                Text("最多保留最近 3 次修改前的清单和封面。已删除的音频需要重新关联。")
                             }
                         }
                         Section {
@@ -81,7 +84,15 @@ struct TransferSheet: View {
             .formStyle(.grouped).navigationTitle(archive == nil ? "备份与迁移" : "预览合并")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(archive == nil ? "完成" : "取消") { dismiss() }.disabled(busy)
+                    Button(archive == nil ? "完成" : "返回") {
+                        if archive == nil { dismiss() }
+                        else {
+                            archive = nil
+                            localBackup = nil
+                            snapshot = []
+                            failure = nil
+                        }
+                    }.disabled(busy)
                 }
             }
         }
@@ -103,7 +114,7 @@ struct TransferSheet: View {
                 defer { busy = false }
                 do {
                     let input = try await LibraryArchive.read(result.get())
-                    localBackup = false
+                    localBackup = nil
                     snapshot = library.lists
                     preferIncoming = false
                     archive = input
@@ -122,17 +133,17 @@ struct TransferSheet: View {
         #endif
     }
 
-    private func loadPrevious() {
+    private func loadPrevious(_ version: LibraryArchive.Backup) {
         busy = true
         message = nil
         failure = nil
         Task { @MainActor in
             defer { busy = false }
             do {
-                let input = try await library.previousLibrary()
+                let input = try await library.previousLibrary(version)
                 snapshot = library.lists
                 preferIncoming = false
-                localBackup = true
+                localBackup = version
                 archive = input
             } catch { failure = error.localizedDescription }
         }
@@ -169,12 +180,12 @@ struct TransferSheet: View {
             if plan.addedLinks > 0 { LabeledContent("新增歌单关联", value: "\(plan.addedLinks) 项") }
             if library.readOnly {
                 Text("当前清单无法读取。恢复会保留损坏文件的副本，使用预览中的清单重新启用写入。")
-                Button(localBackup ? "确认恢复上一版" : "从备份恢复资料库") {
+                Button(localBackup.map { "确认恢复" + $0.title } ?? "从备份恢复资料库") {
                     busy = true
                     Task { @MainActor in
                         defer { busy = false }
                         do {
-                            if localBackup { try await library.recoverPrevious(input) }
+                            if let localBackup { try await library.recoverPrevious(input, version: localBackup) }
                             else { try library.recoverLibrary(from: input) }
                             failure = nil
                             message = "已恢复资料库，原文件已单独保留。"
@@ -186,7 +197,7 @@ struct TransferSheet: View {
                 Button(plan.hasChanges ? "确认合并" : "没有可合并的变更", action: applyMerge)
                     .buttonStyle(.borderedProminent).disabled(!plan.hasChanges)
             }
-        } header: { Text(localBackup ? "上一版 · 本次变更" : "本次变更") }
+        } header: { Text(localBackup.map { $0.title + " · 本次变更" } ?? "本次变更") }
         Section("文件内的歌单") {
             ForEach(input.playlists) { list in LabeledContent(list.name, value: "\(list.tracks.count + (list.linkedIDs?.count ?? 0)) 首") }
         }

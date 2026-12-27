@@ -1,6 +1,6 @@
 {
   "name": "muse-windows",
-  "version": "1.0.0-rc.5",
+  "version": "1.0.0-rc.6",
   "private": true,
   "description": "Muse Windows desktop client",
   "main": "main.cjs",

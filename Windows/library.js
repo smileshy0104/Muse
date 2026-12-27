@@ -3,8 +3,11 @@
 function createLibraryStore(legacy, notify, libraryFile) {
   const key = 'muse-windows-state-v1';
   const previous = key + '-previous';
+  const backups = [previous, previous + '-2', previous + '-3'];
   const playback = key + '-playback';
   const names = new Map([[key, 'library'], [previous, 'previous'], [playback, 'playback'], [key + '-unreadable', 'unreadable']]);
+  names.set(backups[1], 'previous-2');
+  names.set(backups[2], 'previous-3');
   function access(operation, id, value) {
     const result = libraryFile(operation, names.get(id), value);
     if (!result) throw Error('Library storage unavailable');
@@ -72,26 +75,27 @@ function createLibraryStore(legacy, notify, libraryFile) {
       notify('资料库只读，请先在「关于与设置」恢复或重建。');
       return false;
     }
-    let lastBackup;
-    let rotated = false;
+    const changed = [];
     try {
       const prior = storage.getItem(key);
       const next = crypto.randomUUID();
       const encoded = JSON.stringify({ ...state, revision: next });
-      if (prior !== null) {
-        lastBackup = storage.getItem(previous);
-        storage.setItem(previous, prior);
-        rotated = true;
+      const history = backups.map(id => storage.getItem(id));
+      for (let i = backups.length - 1; i >= 0; i--) {
+        const value = i === 0 ? prior : history[i - 1];
+        if (value === null || value === history[i]) continue;
+        storage.setItem(backups[i], value);
+        changed.push([backups[i], history[i]]);
       }
       storage.setItem(key, encoded);
       revision = next;
       lastPlayback = '';
       return true;
     } catch {
-      if (rotated) {
+      for (const [id, raw] of changed.reverse()) {
         try {
-          if (lastBackup === null) storage.removeItem(previous);
-          else storage.setItem(previous, lastBackup);
+          if (raw === null) storage.removeItem(id);
+          else storage.setItem(id, raw);
         } catch { /* The last good primary is still intact. */ }
       }
       notify('资料库保存失败，请检查可用空间。');
@@ -119,22 +123,36 @@ function createLibraryStore(legacy, notify, libraryFile) {
     }
   }
 
-  function recover(replacement) {
+  function backupOptions() {
+    return backups.flatMap((id, index) => {
+      try {
+        const saved = decode(storage.getItem(id));
+        return saved ? [{ index, tracks: saved.tracks.length, mixes: saved.mixes.length, revision: saved.revision }] : [];
+      } catch { return []; }
+    });
+  }
+
+  function recover(replacement, index = 0, revisionExpected) {
     if (replacement && !locked) return false;
     try {
-      const raw = replacement ? JSON.stringify({ ...replacement, revision: crypto.randomUUID() }) : storage.getItem(previous);
-      const saved = decode(raw);
-      if (!saved) return false;
+      if (!Number.isInteger(index) || !backups[index]) return false;
+      const saved = replacement || decode(storage.getItem(backups[index]));
+      if (!saved || (revisionExpected && saved.revision !== revisionExpected)) return false;
+      if (!locked) return persist(saved);
+      const next = crypto.randomUUID();
+      const raw = JSON.stringify({ ...saved, revision: next });
+      if (!decode(raw)) return false;
       const old = storage.getItem(key);
-      if (locked && old !== null) storage.setItem(key + '-unreadable', old);
+      if (old !== null) storage.setItem(key + '-unreadable', old);
       storage.setItem(key, raw);
       locked = false;
-      revision = saved.revision ?? null;
+      revision = next;
+      lastPlayback = '';
       return true;
     } catch { return false; }
   }
 
-  return { restore, persist, checkpoint, recover, get locked() { return locked; } };
+  return { restore, persist, checkpoint, recover, backupOptions, get locked() { return locked; } };
 }
 
 function newestRelease(current, releases) {
@@ -167,34 +185,59 @@ function audioPath(address) {
 }
 
 function planAudioImport(tracks, files) {
-  const local = tracks.filter(track => track.kind === '本地' && track.url);
-  const pending = new Map();
-  const key = title => title.normalize('NFKC').toLowerCase().trim();
-  for (const track of tracks) {
-    if (track.kind !== '本地' || track.url) continue;
-    const name = key(track.title);
-    pending.set(name, pending.has(name) ? null : track);
+  const nameKey = title => title.normalize('NFKC').toLowerCase().trim();
+  const paths = new Map(), digests = new Map(), pending = new Map();
+  function remember(map, key, track) {
+    map.set(key, map.has(key) ? null : track);
   }
-  const paths = new Set(local.map(track => audioPath(track.url)));
-  const existing = new Map(local.filter(track => track.digest).map(track => [track.digest, track]));
-  const seen = new Set();
-  const candidates = [], replacements = [];
-  let duplicates = 0;
+  for (const track of tracks) {
+    if (track.kind !== '本地') continue;
+    if (track.url) remember(paths, audioPath(track.url), track);
+    if (track.digest) remember(digests, track.digest, track);
+    else if (!track.url) remember(pending, nameKey(track.title), track);
+  }
+
+  // Check every existing path before considering moves, independent of scan order.
+  const seenPaths = new Set(), seenDigests = new Set();
+  const candidates = [], replacements = [], unmatched = [];
+  let duplicates = 0, ambiguous = 0;
   for (const file of files) {
     const path = audioPath(file.url);
-    if (paths.has(path) || seen.has(file.digest)) {
-      duplicates++;
+    if (seenPaths.has(path)) { duplicates++; continue; }
+    seenPaths.add(path);
+    if (!paths.has(path)) { unmatched.push(file); continue; }
+    const original = paths.get(path);
+    seenDigests.add(file.digest);
+    if (original?.digest && original.digest !== file.digest) {
+      replacements.push({ original, file, reason: '原路径内容已变化' });
+    } else duplicates++;
+  }
+  const byTitle = [], names = new Map();
+  for (const file of unmatched) {
+    if (seenDigests.has(file.digest)) { duplicates++; continue; }
+    seenDigests.add(file.digest);
+    if (digests.has(file.digest)) {
+      const original = digests.get(file.digest);
+      if (original && !(original.url && seenPaths.has(audioPath(original.url)))) {
+        replacements.push({ original, file, reason: '文件内容一致' });
+      } else duplicates++;
       continue;
     }
-    paths.add(path);
-    seen.add(file.digest);
-    const original = existing.get(file.digest) || pending.get(key(file.title));
-    if (original) {
-      replacements.push({ original, file });
-      pending.delete(key(file.title));
-    } else candidates.push(file);
+    const name = nameKey(file.title);
+    names.set(name, (names.get(name) || 0) + 1);
+    byTitle.push(file);
   }
-  return { candidates, replacements, duplicates };
+  for (const file of byTitle) {
+    const name = nameKey(file.title);
+    const original = pending.get(name);
+    if (original && names.get(name) === 1) {
+      replacements.push({ original, file, reason: '仅歌名匹配，请核对' });
+    } else {
+      if (pending.has(name)) ambiguous++;
+      candidates.push(file);
+    }
+  }
+  return { candidates, replacements, duplicates, ambiguous };
 }
 
 function videoPosition(address, offset) {
@@ -226,7 +269,8 @@ function exportLibrary(state) {
         ? { video: { _0: videoPosition(track.url, track.start), start: Number(track.start || 0), end: track.end ?? null } }
         : { missingAudio: {} };
       list.tracks.push({ id: track.archiveID, title: track.title, artist: track.artist, liked: favorites.has(id),
-        album: track.album || null, lyrics: track.lyrics, source });
+        album: track.album || null, lyrics: track.lyrics, source,
+        audioDigest: track.kind === '本地' ? track.digest : undefined });
     }
     if (linkedIDs.length) list.linkedIDs = linkedIDs;
     return list;
@@ -289,10 +333,12 @@ function mergeArchive(state, archive, validLyrics) {
       priorIDs.add(id);
       if (item.id) references.set(item.id, id);
       if (video) known.set(url, id);
+      const digest = !video && typeof item.audioDigest === 'string' && /^[a-f0-9]{64}$/.test(item.audioDigest)
+        ? item.audioDigest : undefined;
       const lyrics = validLyrics(item.lyrics) ? item.lyrics : undefined;
       next.tracks.push({ id, archiveID: item.id, title: String(item.title || (video ? 'B 站视频' : '本地音乐')),
         artist: String(item.artist || (video ? 'B 站' : '本地音乐')),
-        album: String(item.album || name), kind: video ? 'B 站' : '本地', c: 0, d: 0, url, lyrics, start, end });
+        album: String(item.album || name), kind: video ? 'B 站' : '本地', c: 0, d: 0, url, digest, lyrics, start, end });
       ids.push(id);
       if (video) next.order.push(id);
       else missing++;

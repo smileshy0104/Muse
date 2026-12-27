@@ -19,6 +19,7 @@ library-v1.json
 recent-v1.json
 playback-v1.json
 library-previous.json
+library-previous-*.json
 library-unreadable-*.json
 *.lrc
 Windows/node_modules/

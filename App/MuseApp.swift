@@ -937,7 +937,9 @@ struct LibraryView: View {
                     ShareLink(item: link) { Label("分享原视频", systemImage: "square.and.arrow.up") }
                 } else if song.needsAudio {
                     Button("关联本地音频", systemImage: "folder") { info = song }
-                } else if library.current != nil && library.queue.currentID != song.id {
+                }
+                if !song.needsAudio, library.queue.currentID != nil, library.queue.currentID != song.id,
+                   song.link == nil || library.queue.includesOnline {
                     Button("下一首播放", systemImage: "text.insert") { library.enqueueNext(song) }
                 }
                 Divider()

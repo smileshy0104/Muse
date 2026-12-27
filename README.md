@@ -24,7 +24,7 @@
 
 ## 下载安装
 
-[v1.0.0-rc.5 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.5) · 新增文件夹导入、睡眠定时、Mac 桌面歌词和 Windows 本地歌曲恢复。
+[v1.0.0-rc.5 发布说明与 SHA-256 校验文件](https://github.com/smileshy0104/Muse/releases/tag/v1.0.0-rc.5)
 
 | 平台 | 下载 | 安装方式 |
 | --- | --- | --- |
@@ -148,7 +148,7 @@ Muse 优先显示本地歌词。缺少本地歌词时，打开 B 站歌词面板
 | Mac / iPhone | 「＋ → 备份与迁移 → 导出资料库备份」 | 在「备份与迁移」中选择备份，预览后点「确认合并」 |
 | Windows | 「关于与设置 → 播放与资料库 → 导出资料库」 | 同一页面点「导入 Muse 备份」，恢复 B 站曲目和本地歌曲信息，再关联原音频 |
 
-**Mac 误删歌曲后**，请在下一次编辑、收藏或导入前打开「＋ → 备份与迁移 → 预览上一版资料库」。自动备份只保留上一版清单。恢复后若显示「待关联音频」，打开「歌曲信息 → 关联本地音频」并选择原文件。
+**rc.5 的 Mac 版误删歌曲后**，请在下一次编辑、收藏或导入前打开「＋ → 备份与迁移 → 预览上一版资料库」。自动备份只保留上一版清单。恢复后若显示「待关联音频」，打开「歌曲信息 → 关联本地音频」并选择原文件。
 
 <details>
 <summary>Mac 和 iPhone 如何合并备份、处理重复项？</summary>
@@ -180,7 +180,7 @@ Muse 保存视频链接和曲目起点，播放时从 B 站加载音频或视频
 <details>
 <summary>为什么 Mac 播完一首就停了？</summary>
 
-在「设置 → B 站」同时打开「加载后尝试自动播放」和「曲目结束后自动连播」。查看视频队列里是否还有下一首。Mac 的本地音乐和 B 站曲目分别排队，顺序播放到队尾会停止。
+在「设置 → B 站」同时打开「加载后尝试自动播放」和「曲目结束后自动连播」。查看视频队列里是否还有下一首。在 Mac 版 rc.5 中，本地音乐和 B 站曲目分别排队，顺序播放到队尾会停止。
 
 </details>
 
@@ -208,6 +208,12 @@ Muse 只能读取独立字幕。直接压在画面上的文字无法提取，有
 [Mac 使用指南](Docs/QuickStart.txt) · [Windows 客户端说明](Windows/README.md) · [隐私与联网说明](Docs/Privacy.txt)
 
 如需[反馈问题](https://github.com/smileshy0104/Muse/issues)，请提供系统版本、Muse 版本、复现步骤和实际结果。请勿附上个人资料库备份。
+
+## 源码版 1.0.0-rc.6
+
+- **混合连播**。在 Mac 或 iPhone 的「设置 → 播放」、Windows 的「关于与设置」中开启「本地音乐与 B 站混合连播」，再从歌单选歌。播放 B 站曲目需要联网。Mac 和 iPhone 还需启用 B 站自动播放与连播。
+- **自动备份**。最近 3 次修改前的资料库清单可供恢复。Mac 和 iPhone 在「＋ → 备份与迁移」预览并合并，Windows 在「关于与设置 → 本机自动备份」选择版本后点「恢复所选版本」。原音频仍需单独保存。
+- **Windows 文件关联**。新版备份带有可用的文件摘要，改名后仍能按内容匹配。重新扫描已记录摘要的同路径文件时，可确认内容变化并更新。旧备份遇到同名冲突时，从歌曲菜单手动关联。
 
 ## 1.0.0-rc.5 新功能
 
@@ -269,6 +275,7 @@ npm start
 - 只有命令行工具时，脚本执行独立检查、核心冒烟测试和 Mac 源码类型检查。完整验证需要 Xcode 和 iOS 平台支持。可用 `swift test` 单独运行核心 XCTest。
 - 自定义 Xcode 路径可运行 `DEVELOPER_DIR="/实际路径/Xcode.app/Contents/Developer" bash Scripts/check.sh`。
 - 无音频输出设备时使用 `MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh`。有图形界面和音频输出时，使用 `MUSE_RENDER_STAGE=1 bash Scripts/check.sh` 额外验证沉浸页渲染，截图保存在 `.build/muse-checks/`。
+- 运行 `node Scripts/release-check.cjs` 核对构建版本与下载链接。发布到 GitHub Latest 后，执行 `node Scripts/release-check.cjs --sync-latest` 检查安装包和校验文件是否齐全，同步 README 和官网源码中的下载链接。
 - 执行 `bash Scripts/package-mac.sh` 生成本机架构的临时签名 DMG 和 SHA-256 文件。脚本会挂载镜像并校验签名和说明文件，产物位于 `.build/releases/`。
 
 </details>

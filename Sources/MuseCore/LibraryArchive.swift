@@ -80,10 +80,47 @@ struct LibraryArchive {
         return Self(envelope.playlists, includesArtwork: envelope.includesArtwork ?? true)
     }
 
-    // Internal recovery only: unlike a portable archive, the previous on-device
-    // index may refer to copies still present in this library's own sandbox.
-    static func localBackup(in folder: URL) async throws -> Self {
-        let url = folder.appending(path: "library-previous.json")
+    enum Backup: String, CaseIterable {
+        case previous = "library-previous.json"
+        case second = "library-previous-2.json"
+        case third = "library-previous-3.json"
+
+        var title: String {
+            switch self {
+            case .previous: return "上一版"
+            case .second: return "2 次修改前"
+            case .third: return "3 次修改前"
+            }
+        }
+
+        static func save(_ bytes: Data, replacing prior: Data?, to index: URL) throws {
+            guard let prior else { return try bytes.write(to: index, options: .atomic) }
+            let folder = index.deletingLastPathComponent()
+            let targets = allCases.map { folder.appending(path: $0.rawValue) }
+            let history = try targets.map { url -> Data? in
+                guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+                return try Data(contentsOf: url, options: .mappedIfSafe)
+            }
+            var changed: [Int] = []
+            do {
+                for i in targets.indices.reversed() {
+                    guard let data = i == 0 ? prior : history[i - 1] else { continue }
+                    try data.write(to: targets[i], options: .atomic)
+                    changed.append(i)
+                }
+                try bytes.write(to: index, options: .atomic)
+            } catch {
+                for i in changed.reversed() {
+                    if let old = history[i] { try? old.write(to: targets[i], options: .atomic) }
+                    else { try? FileManager.default.removeItem(at: targets[i]) }
+                }
+                throw error
+            }
+        }
+    }
+
+    static func localBackup(in folder: URL, version: Backup = .previous) async throws -> Self {
+        let url = folder.appending(path: version.rawValue)
         var lists = try LibraryArtwork(folder: folder).decode(Data(contentsOf: url))
         try validate(lists, local: true)
         for i in lists.indices {
@@ -253,7 +290,7 @@ final class LibraryArtwork {
         }
     }
     private var files: [Cover: UUID] = [:]
-    private var previous: Set<UUID>?
+    private var coverHistory: [Set<UUID>] = []
 
     init(folder: URL) {
         directory = folder.appending(path: "Artwork", directoryHint: .isDirectory)
@@ -293,8 +330,7 @@ final class LibraryArtwork {
         return lists
     }
 
-    // Commit new files before publishing their references. Keep the last index's
-    // artwork for recovery and retire only covers two successful saves old.
+    // Retain artwork until its last referencing backup has rotated out.
     func save(_ lists: [Playlist], rotatingBackup: Bool, writeIndex: (Data) throws -> Void) throws {
         var next: [Cover: UUID] = [:]
         var created: [URL] = []
@@ -326,12 +362,18 @@ final class LibraryArtwork {
         let retained = Set(files.values)
         files = next
         guard rotatingBackup else { return }
-        // After a restart scan once, after replacing the old backup.
-        let candidates = previous ?? Set((try? FileManager.default.contentsOfDirectory(atPath: directory.path))?
-            .compactMap(UUID.init(uuidString:)) ?? [])
-        for id in candidates.subtracting(retained).subtracting(next.values) {
+        if coverHistory.isEmpty {
+            // Pre-launch backups can reference any existing file. After two more saves
+            // every surviving generation is known without decoding older libraries.
+            let disk = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+            coverHistory.append(Set(disk?.compactMap(UUID.init(uuidString:)) ?? []))
+        }
+        coverHistory.append(retained)
+        guard coverHistory.count > LibraryArchive.Backup.allCases.count else { return }
+        var candidates = coverHistory.removeFirst()
+        for ids in coverHistory { candidates.subtract(ids) }
+        for id in candidates.subtracting(next.values) {
             try? FileManager.default.removeItem(at: directory.appending(path: id.uuidString))
         }
-        previous = retained
     }
 }

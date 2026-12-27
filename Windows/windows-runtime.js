@@ -41,7 +41,7 @@
     if (!running || song()?.kind !== '本地' || audio.getAttribute('src') !== song().url) return;
     const failed = song().title;
     const index = order.indexOf(current);
-    const next = order.slice(index + 1).find(id => tracks[id]?.kind === '本地' && tracks[id].url);
+    const next = order.slice(index + 1).find(id => tracks[id]?.url && (tracks[id].kind === '本地' || mixedPlayback()));
     serial++;
     quiet();
     if (sleepAtEnd) stopForSleep();
@@ -55,11 +55,14 @@
     else originalPause();
   };
   const originalSelect = select;
+  const mixedPlayback = () => localStorage.getItem('muse-mixed-playback') === '1';
   select = function (id, queue, auto) {
     if (!tracks[id]) return;
     if (tracks[id].kind === '本地' && !tracks[id].url) return attachAudio(tracks[id]);
     stopBili();
-    if (queue && tracks[id].kind === 'B 站') queue = queue.filter(i => tracks[i].kind === 'B 站');
+    if (queue && !mixedPlayback() && tracks[id].kind !== '示例') {
+      queue = queue.filter(i => tracks[i].kind === tracks[id].kind);
+    }
     originalSelect(id, queue?.filter(i => tracks[i].kind !== '本地' || tracks[i].url), auto);
     checkpoint();
   };
@@ -404,7 +407,7 @@
     if (!local) return;
     const area = $('sheet').querySelector('.fileArea');
     area.insertAdjacentHTML('afterend', '<button class="pill" data-a="folder">选择文件夹</button>');
-    $('sheet').querySelector('.notice span').textContent = '可以直接拖入音频或文件夹。歌曲按原路径播放，移动文件后需重新导入。';
+    $('sheet').querySelector('.notice span').textContent = '可以直接拖入音频或文件夹。歌曲按原路径播放，移动后可扫描新文件夹更新路径。';
   };
 
   let scanning = false;
@@ -415,7 +418,7 @@
   function beginScan(retry) {
     if (scanning) return false;
     if (store.locked) {
-      toast('资料库只读，请先恢复上一版。');
+      toast('资料库只读，请先恢复备份。');
       return false;
     }
     if (!retry) { scanned = []; invalidURLs = []; }
@@ -453,38 +456,49 @@
     demoKind = 'files';
     pending = '本地精选';
     preview();
-    $('sheet').querySelector('.hint').textContent = '按原路径播放，移动文件后需重新导入。';
+    $('sheet').querySelector('.hint').textContent = '按原路径播放，移动后可扫描新文件夹更新路径。';
+  }
+
+  function resetLocalPlayer() {
+    serial++;
+    quiet();
+    audio.removeAttribute('src');
+    audio.load();
   }
 
   function relinkFiles() {
     const next = snapshot();
     next.tracks = tracks.slice();
     const selected = all('input[data-relink]:checked');
-    if (!selected.length) return toast('请选择要更新路径的曲目。');
+    if (!selected.length) return toast('请勾选需要更新的音频。');
+    let resetCurrent = false;
     for (const row of selected) {
       const { original, file } = plan.replacements[Number(row.dataset.relink)];
       if (tracks[original.id] !== original) return toast('歌曲已更改，请重新扫描。');
+      if (original.id === current) resetCurrent = true;
       next.tracks[original.id] = { ...original, url: file.url, digest: file.digest, d: file.d || original.d };
     }
+    if (resetCurrent) next.pos = 0;
     if (!persist(next)) return;
+    if (resetCurrent) resetLocalPlayer();
     applyState(next);
     render();
     showScanResults(plan.failures);
-    toast('已更新 ' + selected.length + ' 首歌曲的路径');
+    toast('已更新 ' + selected.length + ' 首歌曲的音频');
   }
 
   function showScanResults(failures) {
     plan = planAudioImport(tracks, scanned);
     plan.failures = failures;
-    const { candidates, duplicates, replacements } = plan;
-    const repeated = duplicates + replacements.length;
-    if (!failures.length && candidates.length && !repeated) return previewFiles();
-    const summary = '可导入 ' + candidates.length + ' 首，重复或待关联 ' + repeated + ' 首，失败 ' + failures.length + ' 项。';
-    const moves = replacements.map(({ original, file }, i) =>
+    const { candidates, duplicates, replacements, ambiguous } = plan;
+    if (!failures.length && candidates.length && !duplicates && !replacements.length && !ambiguous) return previewFiles();
+    const summary = '可导入 ' + candidates.length + ' 首，重复 ' + duplicates + ' 首，可更新 ' + replacements.length + ' 首，失败 ' + failures.length + ' 项。' +
+      (ambiguous ? '其中 ' + ambiguous + ' 个文件存在同名冲突。可作为新歌导入，或从歌曲菜单手动关联。' : '');
+    const moves = replacements.map(({ original, file, reason }, i) =>
       '<label class="row gap"><input type="checkbox" data-relink="' + i + '">' +
-      '<span style="overflow-wrap:anywhere">' + esc(original.title) + ' → ' + esc(decodeURI(file.url)) + '</span></label>').join('');
-    const relink = moves ? '<p>以下文件与原曲内容相同，或与待关联曲目同名。请核对后勾选新路径。</p>' + moves +
-      '<button class="pill" data-a="relinkFiles">更新所选路径</button>' : '';
+      '<span style="overflow-wrap:anywhere">' + esc(reason) + ' · ' + esc(original.title) + ' · ' + esc(original.artist) + ' → ' + esc(decodeURI(file.url)) + '</span></label>').join('');
+    const relink = moves ? '<p>请核对音频后勾选。更新会保留歌单、收藏和歌词。</p>' + moves +
+      '<button class="pill" data-a="relinkFiles">更新所选音频</button>' : '';
     const names = failures.map(name => '<p class="trunc">' + esc(name) + '</p>').join('');
     const retry = failures.length ? '<button class="pill" data-a="retryFiles">重试失败项</button>' : '';
     const proceed = candidates.length ? '<button class="round primary" data-a="previewFiles">预览曲目</button>' : '';
@@ -527,8 +541,9 @@
       const next = snapshot();
       next.tracks = tracks.slice();
       next.tracks[track.id] = { ...track, url: file.url, digest: file.digest, d: duration };
+      if (track.id === current) next.pos = 0;
       if (!persist(next)) return;
-      if (track.id === current) { quiet(); serial++; }
+      if (track.id === current) resetLocalPlayer();
       applyState(next);
       render();
       toast('已关联「' + track.title + '」');
@@ -550,14 +565,23 @@
       const bar = $('scanProgress');
       bar.max = result.files.length || 1;
       bar.value = 0;
-      for (const file of result.files) {
-        $('scanName').textContent = '验证音频 · ' + file.title;
-        const duration = await durationOf(file.url, probe.signal);
-        if (probe.signal.aborted || !$('scanProgress')) return;
-        if (duration > 0) scanned.push({ ...file, d: duration });
-        else { invalidURLs.push(file.url); failures.push(file.title + ' · 无法解码'); }
-        bar.value++;
+      const signal = probe.signal;
+      const pendingFiles = result.files.entries();
+      const verified = new Array(result.files.length);
+      async function verifyFiles() {
+        for (const [index, file] of pendingFiles) {
+          if (signal.aborted || !$('scanProgress')) return;
+          $('scanName').textContent = '验证音频 · ' + file.title;
+          const duration = await durationOf(file.url, signal);
+          if (signal.aborted || !$('scanProgress')) return;
+          if (duration > 0) verified[index] = { ...file, d: duration };
+          else { invalidURLs.push(file.url); failures.push(file.title + ' · 无法解码'); }
+          bar.value++;
+        }
       }
+      await Promise.all([verifyFiles(), verifyFiles(), verifyFiles()]);
+      if (signal.aborted || !$('scanProgress')) return;
+      for (const file of verified) if (file) scanned.push(file);
       showScanResults(failures);
     } finally { scanning = false; probe = null; }
   }
@@ -613,7 +637,7 @@
     if (key === 'relinkFiles') return relinkFiles();
     if (key === 'previewFiles') return previewFiles();
     const edit = ['heart', 'create', 'put', 'pickOne', 'remove'].includes(command);
-    if (edit && store.locked) return toast('资料库只读，请先恢复上一版。');
+    if (edit && store.locked) return toast('资料库只读，请先恢复备份。');
     const before = edit ? structuredClone(snapshot()) : null;
     const result = originalAct(key);
     if (edit && !persist(snapshot())) {
@@ -688,6 +712,8 @@
   }
   about = function () {
     sheet('播放与资料库',
+      '<label class="row gap"><input type="checkbox" id="mixedPlayback">本地音乐与 B 站混合连播</label>' +
+      '<p>下次选歌时按列表顺序混合排队。播放 B 站曲目需要联网。</p>' +
       '<label class="label" for="sourceMode">B 站播放来源</label>' +
       '<select class="field" id="sourceMode"><option value="preferAudio">优先纯音频</option>' +
       '<option value="audioOnly">仅纯音频</option><option value="video">官方视频</option></select>' +
@@ -705,8 +731,11 @@
       '<label class="row gap"><input type="checkbox" id="automaticChecks">启动时自动检查 GitHub 更新</label>' +
       '<button class="pill" id="checkUpdates">检查更新</button>' +
       (availableRelease ? '<button class="pill" id="getUpdate">下载 ' + esc(availableRelease) + '</button>' : '') +
-      '<button class="pill" id="restorePrevious">恢复上一版资料库</button>' +
+      '<label class="label" for="backupVersion">本机自动备份</label><select class="field" id="backupVersion"></select>' +
+      '<button class="pill" id="restorePrevious">恢复所选版本</button>' +
       (store.locked ? '<button class="pill" id="rebuild">保留损坏清单并新建资料库</button>' : ''));
+    $('mixedPlayback').checked = mixedPlayback();
+    $('mixedPlayback').onchange = event => localStorage.setItem('muse-mixed-playback', event.target.checked ? '1' : '0');
     $('automaticChecks').checked = localStorage.getItem(updatesKey) === '1';
     $('automaticChecks').onchange = event => localStorage.setItem(updatesKey, event.target.checked ? '1' : '0');
     $('checkUpdates').onclick = () => checkUpdates(false);
@@ -726,12 +755,21 @@
       setSleepTimer(event.target.value);
       about();
     };
+    const backups = store.backupOptions();
+    const versions = $('backupVersion');
+    for (const backup of backups) {
+      const label = ['上一版', '2 次修改前', '3 次修改前'][backup.index];
+      versions.add(new Option(label + ' · ' + backup.mixes + ' 个歌单 · ' + backup.tracks + ' 首', backup.index));
+    }
+    if (!backups.length) versions.add(new Option('暂无可用备份'));
+    versions.disabled = $('restorePrevious').disabled = !backups.length;
     $('restorePrevious').onclick = () => {
-      if (!confirm('恢复上一版资料库并重新加载播放器？')) return;
-      if (store.recover()) {
+      const backup = backups[versions.selectedIndex];
+      if (!backup || !confirm('将当前资料库替换为「' + versions.selectedOptions[0].text + '」并重新加载播放器？')) return;
+      if (store.recover(null, backup.index, backup.revision)) {
         recovering = true;
         location.reload();
-      } else toast('没有可恢复的上一版，或可用空间不足。');
+      } else toast('恢复失败，请重新打开设置并检查磁盘空间。');
     };
     $('sourceMode').value = mode();
     $('qualityMode').value = quality();
@@ -781,7 +819,17 @@
   const originalSkip = skip;
   skip = function (direction, ended = false) {
     if (ended && sleepAtEnd) return stopForSleep();
+    if (ended && !repeat && !shuffled && mixedPlayback() && order.indexOf(current) === order.length - 1) {
+      quiet();
+      pos = 0;
+      dock();
+      checkpoint();
+      return;
+    }
     originalSkip(direction, ended);
+  };
+  audio.onended = () => {
+    if (running && song()?.kind === '本地' && audio.getAttribute('src') === song().url && audio.ended) skip(1, true);
   };
 
   let session = 0;
@@ -809,14 +857,24 @@
     if (typeof message === 'string') {
       try { message = JSON.parse(message); } catch { return; }
     }
-    if (sleepAtEnd && message?.event === 'ended') return stopForSleep();
+    if (message?.event === 'ended') return finishOnlineTrack();
     const seconds = Number(message?.currentTime ?? message?.data?.currentTime);
     if (!Number.isFinite(seconds) || !song()) return;
-    if (sleepAtEnd && song().end && seconds >= song().end) return stopForSleep();
+    if (song().end && seconds >= song().end) return finishOnlineTrack();
     pos = Math.max(0, seconds - Number(song().start || 0));
     song().d = Math.max(song().d || 0, pos);
     progressUpdate();
   });
+
+  function finishOnlineTrack() {
+    running = false;
+    pos = 0;
+    if (sleepAtEnd) return stopForSleep();
+    if (repeat || shuffled || order.indexOf(current) + 1 < order.length) return skip(1, true);
+    stopBili();
+    dock();
+    checkpoint();
+  }
 
   function unavailable(options) {
     if (session !== options.session) return;
@@ -844,14 +902,7 @@
         dock();
         checkpoint();
         break;
-      case 'ended':
-        running = false;
-        pos = 0;
-        dock();
-        if (sleepAtEnd) return stopForSleep();
-        if (repeat || shuffled || order.indexOf(current) + 1 < order.length) skip(1, true);
-        else checkpoint();
-        break;
+      case 'ended': return finishOnlineTrack();
       case 'error': unavailable(options); break;
     }
   }

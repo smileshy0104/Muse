@@ -193,7 +193,7 @@ struct QueueView: View {
                                     Image(systemName: active && library.playing ? "waveform" : "music.note").frame(width: 22)
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(track.title).font(.headline).lineLimit(1)
-                                        Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                        Text(track.link == nil ? track.artist : "B 站 · " + track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                     Spacer()
                                 }.contentShape(Rectangle())
@@ -207,7 +207,7 @@ struct QueueView: View {
                         }.buttonStyle(.borderless)
                     }
                 } header: {
-                    Text("\(library.queue.shuffled ? "随机 · " : "")\(library.queue.repeatMode.rawValue) · \(library.queue.tracks.count) 首本地音乐")
+                    Text("\(library.queue.shuffled ? "随机 · " : "")\(library.queue.repeatMode.rawValue) · \(library.queue.tracks.count) 首歌曲")
                 } footer: { Text("队列调整不会改变歌单或删除文件。") }
             }
             .navigationTitle("播放队列")
