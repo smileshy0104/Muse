@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum SectionID: Hashable {
-    case home, recent, all, playlists, liked, local, list(UUID), library, search
+    case home, recent, frequent, missing, withoutLyrics, all, playlists, liked, local, list(UUID), library, search
 }
 
 enum PhoneTab: String, CaseIterable {

@@ -1,9 +1,20 @@
 // Keep the v1 library readable by existing installations. Playback checkpoints
 // are small and versioned so a stale queue cannot refer to newly renumbered IDs.
-function createLibraryStore(storage, notify) {
+function createLibraryStore(legacy, notify, libraryFile) {
   const key = 'muse-windows-state-v1';
   const previous = key + '-previous';
   const playback = key + '-playback';
+  const names = new Map([[key, 'library'], [previous, 'previous'], [playback, 'playback'], [key + '-unreadable', 'unreadable']]);
+  function access(operation, id, value) {
+    const result = libraryFile(operation, names.get(id), value);
+    if (!result) throw Error('Library storage unavailable');
+    return result.value;
+  }
+  const storage = libraryFile ? {
+    getItem(id) { return access('read', id) ?? legacy.getItem(id); },
+    setItem(id, value) { access('write', id, value); },
+    removeItem(id) { access('remove', id); }
+  } : legacy;
   let locked = false;
   let revision = null;
   let lastPlayback = '';
@@ -30,7 +41,7 @@ function createLibraryStore(storage, notify) {
       if (!saved) throw Error('Invalid library');
     } catch {
       locked = true;
-      notify('资料库无法读取，已暂停写入。可在「关于与设置」恢复上一版。');
+      notify('资料库无法读取，已暂停写入。可在「关于与设置」恢复或重建。');
       return null;
     }
     revision = saved.revision ?? null;
@@ -58,7 +69,7 @@ function createLibraryStore(storage, notify) {
 
   function persist(state) {
     if (locked) {
-      notify('资料库只读，请先在「关于与设置」恢复上一版。');
+      notify('资料库只读，请先在「关于与设置」恢复或重建。');
       return false;
     }
     let lastBackup;
@@ -108,9 +119,10 @@ function createLibraryStore(storage, notify) {
     }
   }
 
-  function recover() {
+  function recover(replacement) {
+    if (replacement && !locked) return false;
     try {
-      const raw = storage.getItem(previous);
+      const raw = replacement ? JSON.stringify({ ...replacement, revision: crypto.randomUUID() }) : storage.getItem(previous);
       const saved = decode(raw);
       if (!saved) return false;
       const old = storage.getItem(key);
@@ -125,6 +137,29 @@ function createLibraryStore(storage, notify) {
   return { restore, persist, checkpoint, recover, get locked() { return locked; } };
 }
 
+function newestRelease(current, releases) {
+  function parts(tag) {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/.exec(tag);
+    if (!match) return null;
+    const values = match.slice(1, 4).map(Number);
+    values.push(match[4] ? Number(match[4]) : Number.MAX_SAFE_INTEGER);
+    return values.every(Number.isSafeInteger) ? values : null;
+  }
+  let best = parts(current);
+  if (!best) return null;
+  let tag = null;
+  for (const release of releases) {
+    const candidate = parts(release.tag_name);
+    if (!candidate || release.draft || (!current.includes('-rc.') && release.tag_name.includes('-rc.'))) continue;
+    const difference = candidate.findIndex((value, i) => value !== best[i]);
+    if (difference >= 0 && candidate[difference] > best[difference]) {
+      tag = release.tag_name;
+      best = candidate;
+    }
+  }
+  return tag;
+}
+
 function audioPath(address) {
   // Older imports stored Unicode and spaces without consistent URL encoding.
   try { return decodeURI(address).toLowerCase(); }
@@ -132,7 +167,14 @@ function audioPath(address) {
 }
 
 function planAudioImport(tracks, files) {
-  const local = tracks.filter(track => track.kind === '本地');
+  const local = tracks.filter(track => track.kind === '本地' && track.url);
+  const pending = new Map();
+  const key = title => title.normalize('NFKC').toLowerCase().trim();
+  for (const track of tracks) {
+    if (track.kind !== '本地' || track.url) continue;
+    const name = key(track.title);
+    pending.set(name, pending.has(name) ? null : track);
+  }
   const paths = new Set(local.map(track => audioPath(track.url)));
   const existing = new Map(local.filter(track => track.digest).map(track => [track.digest, track]));
   const seen = new Set();
@@ -146,9 +188,11 @@ function planAudioImport(tracks, files) {
     }
     paths.add(path);
     seen.add(file.digest);
-    const original = existing.get(file.digest);
-    if (original) replacements.push({ original, file });
-    else candidates.push(file);
+    const original = existing.get(file.digest) || pending.get(key(file.title));
+    if (original) {
+      replacements.push({ original, file });
+      pending.delete(key(file.title));
+    } else candidates.push(file);
   }
   return { candidates, replacements, duplicates };
 }
@@ -167,52 +211,114 @@ function videoPosition(address, offset) {
   return 'https://www.bilibili.com/video/' + match[1] + '/?p=' + page + '&t=' + start;
 }
 
+function exportLibrary(state) {
+  const included = new Set();
+  const favorites = new Set(state.favorites);
+  function encodeList(mix) {
+    const list = { id: mix.archiveID, name: mix.name, tracks: [] };
+    const linkedIDs = [];
+    for (const id of new Set(mix.ids)) {
+      const track = state.tracks[id];
+      if (track.kind === '示例') continue;
+      if (included.has(id)) { linkedIDs.push(track.archiveID); continue; }
+      included.add(id);
+      const source = track.kind === 'B 站'
+        ? { video: { _0: videoPosition(track.url, track.start), start: Number(track.start || 0), end: track.end ?? null } }
+        : { missingAudio: {} };
+      list.tracks.push({ id: track.archiveID, title: track.title, artist: track.artist, liked: favorites.has(id),
+        album: track.album || null, lyrics: track.lyrics, source });
+    }
+    if (linkedIDs.length) list.linkedIDs = linkedIDs;
+    return list;
+  }
+  const playlists = state.mixes.map(encodeList);
+  const loose = state.tracks.filter(t => t.kind !== '示例' && !included.has(t.id));
+  if (loose.length) {
+    playlists.push(encodeList({ name: '未归类歌曲', ids: loose.map(track => track.id), archiveID: crypto.randomUUID() }));
+  }
+  return { format: 'Muse', version: 1, playlists, includesArtwork: false };
+}
+
 // Stage the entire merge first. No array from the current player may be mutated on failure.
-function mergeVideoArchive(state, archive, validLyrics) {
+function mergeArchive(state, archive, validLyrics) {
   if (archive?.format !== 'Muse' || archive.version !== 1 || !Array.isArray(archive.playlists)) throw Error('无效的备份版本或格式');
   const next = { ...state, tracks: state.tracks.slice(), mixes: state.mixes.slice(),
     order: state.order.slice(), favorites: state.favorites.slice() };
   const lists = new Map(next.mixes.map((list, i) => [list.name, i]));
   const locations = new Map();
-  let added = 0, duplicates = 0, skipped = 0;
+  const listIDs = new Map(next.mixes.map((list, i) => [list.archiveID, i]).filter(([id]) => id));
+  if (archive.playlists.length > 10000) throw Error('备份过大');
+  const references = new Map();
+  const linkedLists = [];
+  const trackIDs = new Map(next.tracks.filter(t => t.archiveID).map(t => [t.archiveID, t.id]));
+  let added = 0, duplicates = 0, missing = 0, linked = 0, count = 0;
   for (const list of archive.playlists) {
     if (!Array.isArray(list?.tracks)) throw Error('歌单格式无效');
     const name = typeof list.name === 'string' && list.name.trim() || '导入歌单';
-    let index = lists.get(name);
+    let index = listIDs.get(list.id) ?? lists.get(name);
+    if (list.id && next.mixes[index]?.archiveID && next.mixes[index].archiveID !== list.id) index = undefined;
     const ids = index === undefined ? [] : next.mixes[index].ids.slice();
-    const known = locations.get(name) ?? new Set();
-    if (!locations.has(name)) {
+    const known = locations.get(list.id || name) ?? new Map();
+    if (!locations.has(list.id || name)) {
       for (const id of ids) {
         const track = next.tracks[id];
-        if (track.kind === 'B 站') known.add(videoPosition(track.url, track.start));
+        if (track.kind === 'B 站') known.set(videoPosition(track.url, track.start), id);
       }
-      locations.set(name, known);
+      locations.set(list.id || name, known);
     }
-    const before = ids.length;
+    const priorIDs = new Set(ids);
     for (const item of list.tracks) {
       const video = item?.source?.video;
-      if (!video) { skipped++; continue; }
-      const url = videoPosition(video._0 ?? video.url ?? video.link, video.start);
-      const start = Number(video.start ?? new URL(url).searchParams.get('t') ?? 0);
-      const end = video.end ?? null;
+      if (++count > 10000 || (!video && !item?.source?.missingAudio)) throw Error('音源无效或备份过大');
+      if (item.id && references.has(item.id)) throw Error('曲目 ID 重复');
+      const url = video ? videoPosition(video._0 ?? video.url ?? video.link, video.start) : '';
+      const start = video ? Number(video.start ?? new URL(url).searchParams.get('t') ?? 0) : 0;
+      const end = video?.end ?? null;
       if (end !== null && (!Number.isSafeInteger(end) || end <= start)) throw Error('无效的分曲时间');
-      if (known.has(url)) { duplicates++; continue; }
-      known.add(url);
+      const existing = trackIDs.get(item.id) ?? known.get(url);
+      if (existing !== undefined) {
+        const track = next.tracks[existing];
+        const original = track.kind === 'B 站' ? videoPosition(track.url, track.start) : '';
+        if (original !== url) throw Error('曲目来源冲突');
+        if (item.id) references.set(item.id, existing);
+        if (!priorIDs.has(existing)) { ids.push(existing); priorIDs.add(existing); linked++; }
+        duplicates++;
+        continue;
+      }
       const id = next.tracks.length;
+      priorIDs.add(id);
+      if (item.id) references.set(item.id, id);
+      if (video) known.set(url, id);
       const lyrics = validLyrics(item.lyrics) ? item.lyrics : undefined;
-      next.tracks.push({ id, title: String(item.title || 'B 站视频'), artist: String(item.artist || 'B 站'),
-        album: String(item.album || name), kind: 'B 站', c: 0, d: 0, url, lyrics, start, end });
+      next.tracks.push({ id, archiveID: item.id, title: String(item.title || (video ? 'B 站视频' : '本地音乐')),
+        artist: String(item.artist || (video ? 'B 站' : '本地音乐')),
+        album: String(item.album || name), kind: video ? 'B 站' : '本地', c: 0, d: 0, url, lyrics, start, end });
       ids.push(id);
-      next.order.push(id);
+      if (video) next.order.push(id);
+      else missing++;
       if (item.liked) next.favorites.push(id);
       added++;
     }
-    if (before === ids.length) continue;
+    if (list.linkedIDs && !Array.isArray(list.linkedIDs)) throw Error('歌曲关联无效');
     if (index === undefined) {
       index = next.mixes.length;
       lists.set(name, index);
       next.mixes.push({ name, tag: '导入资料库', c: 0, ids });
     } else next.mixes[index] = { ...next.mixes[index], ids };
+    if (list.id) {
+      listIDs.set(list.id, index);
+      next.mixes[index].archiveID = list.id;
+    }
+    if (list.linkedIDs) linkedLists.push([index, list.linkedIDs]);
   }
-  return { next, added, duplicates, skipped };
+  for (const [index, refs] of linkedLists) {
+    const ids = next.mixes[index].ids;
+    const seen = new Set(ids);
+    for (const ref of refs) {
+      const id = references.get(ref);
+      if (id === undefined) throw Error('歌曲关联无效');
+      if (!seen.has(id)) { ids.push(id); seen.add(id); linked++; }
+    }
+  }
+  return { next, added, duplicates, missing, linked };
 }

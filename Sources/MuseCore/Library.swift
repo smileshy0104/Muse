@@ -57,6 +57,9 @@ public struct Playlist: Identifiable, Codable, Equatable {
     public var tracks: [Track]
     public var cover: Data?
 
+    // Other playlists reference the one stored record by ID.
+    var linkedIDs: [UUID]?
+
     public init(name: String, tracks: [Track], cover: Data? = nil) {
         id = UUID()
         self.name = name

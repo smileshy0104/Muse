@@ -12,6 +12,12 @@ Windows 端采用 Electron 外壳。prepare.cjs 在启动或打包前将 Prototy
 
 在仓库根目录运行 `node --test Scripts/WindowsChecks.cjs` 可检查资料库恢复、备份合并、音频扫描和播放重试。
 
+## 资料库与恢复
+
+rc.5 从旧版 localStorage 读取资料库。新写入的资料库、上一版和续播记录保存在 Electron 用户数据目录下的 MuseLibrary 文件夹内。主清单损坏时，打开「关于与设置」可恢复上一版、导入外部备份或新建资料库。恢复时会单独保存损坏清单。
+
+JSON 备份保留跨歌单的歌曲关联、收藏和歌词。迁移后点待关联歌曲，选择原文件。也可导入音乐文件夹，核对同名条目后批量更新路径。检查更新时会访问 GitHub Releases，启动时自动检查默认关闭。
+
 ## 打包
 
     cd Windows

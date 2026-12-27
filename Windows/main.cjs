@@ -1,6 +1,7 @@
 const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, session, shell, Tray } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
+const { fileURLToPath } = require("node:url");
 const rendererPath = path.join(__dirname, "renderer", "Muse.html");
 let mainWindow;
 let tray;
@@ -33,9 +34,17 @@ function installTray() {
   ]));
   tray.on("double-click", () => { mainWindow?.show(); mainWindow?.focus(); });
 }
+const { libraryFiles } = require('./library-files.cjs');
+const accessLibrary = libraryFiles(path.join(app.getPath('userData'), 'MuseLibrary'));
+ipcMain.on('muse:library', (event, operation, name, value) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) { event.returnValue = null; return; }
+  try { event.returnValue = { value: accessLibrary(operation, name, value) }; }
+  catch { event.returnValue = null; }
+});
 const { extensions, scanAudio } = require('./audio-import.cjs');
 let audioScan;
 let failedPaths = [];
+let lastScan = new Map();
 ipcMain.handle('muse:scan-audio', async (event, source, dropped) => {
   if (event.senderFrame !== mainWindow?.webContents.mainFrame || audioScan) return null;
   const controller = new AbortController();
@@ -43,12 +52,14 @@ ipcMain.handle('muse:scan-audio', async (event, source, dropped) => {
   try {
     let paths;
     if (source === 'drop') paths = dropped;
-    else if (source === 'retry') paths = failedPaths;
+    else if (source === 'retry') {
+      paths = [...failedPaths, ...(dropped || []).map(url => lastScan.get(url)).filter(Boolean)];
+    }
     else {
       const directory = source === 'folder';
       const result = await dialog.showOpenDialog(mainWindow, {
         title: directory ? '选择音乐文件夹' : '选择音乐文件',
-        properties: [directory ? 'openDirectory' : 'openFile', 'multiSelections'],
+        properties: source === 'attach' ? ['openFile'] : [directory ? 'openDirectory' : 'openFile', 'multiSelections'],
         filters: directory ? [] : [{ name: '音频文件', extensions }]
       });
       if (result.canceled) return null;
@@ -60,6 +71,7 @@ ipcMain.handle('muse:scan-audio', async (event, source, dropped) => {
     });
     if (controller.signal.aborted) return null;
     failedPaths = result.failures;
+    lastScan = new Map(result.files.map(file => [file.url, fileURLToPath(file.url)]));
     return { files: result.files, failures: failedPaths.map(filename => path.basename(filename)) };
   } finally {
     audioScan = null;
@@ -196,6 +208,16 @@ ipcMain.handle("muse:audio", async (event, address, first, last) => {
   const limit = segment ? last - first + 1 : 2000000;
   return (await readBody(response, limit)).toString(segment ? 'base64' : 'utf8');
 });
+ipcMain.handle('muse:updates', async event => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) throw Error('Invalid sender');
+  const response = await fetch('https://api.github.com/repos/smileshy0104/Muse/releases?per_page=30', {
+    redirect: 'error', credentials: 'omit', signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw Error('Release check failed');
+  const releases = JSON.parse((await readBody(response, 4000000)).toString('utf8'));
+  return { current: app.getVersion(), releases: releases.map(({ tag_name, draft }) => ({ tag_name, draft })) };
+});
+
 ipcMain.handle("muse:export-backup", async (_event, payload) => {
   const result = await dialog.showSaveDialog(mainWindow, { title: "导出 Muse 资料库备份", defaultPath: "Muse-Library.muse.json", filters: [{ name: "Muse 备份", extensions: ["json"] }] });
   if (result.canceled || !result.filePath) return false;

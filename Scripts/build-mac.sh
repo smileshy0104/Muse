@@ -31,11 +31,7 @@ plutil -insert CFBundleVersion -string "$(awk '/^CURRENT_PROJECT_VERSION = / {pr
 plutil -insert LSMinimumSystemVersion -string "$minimum" "$info"
 plutil -insert CFBundleDevelopmentRegion -string zh-Hans "$info"
 plutil -insert NSPrincipalClass -string NSApplication "$info"
-rights="$stage/Muse.entitlements"
-plutil -create xml1 "$rights"
-for key in app-sandbox network.client files.user-selected.read-write; do
-  /usr/libexec/PlistBuddy -c "Add :com.apple.security.$key bool true" "$rights"
-done
+rights="App/Muse.entitlements"
 codesign --sign - --entitlements "$rights" "$app"
 codesign --verify --strict "$app"
 if [[ -e .build/Muse.app ]]; then mv .build/Muse.app "$stage/previous.app"; fi

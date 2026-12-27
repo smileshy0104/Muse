@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 // Offline integration checks use a disposable library and synthetic metadata.
 @main
@@ -60,6 +61,14 @@ struct ImportChecks {
         try check(reloaded.remove(playlistID: list.id, trackID: song.id) && reloaded.songs.count == 1, "移除单曲不影响其余曲目")
         let original = directory.appending(path: "original.wav")
         try Data([0,1,2]).write(to: original)
+        let bad = await reloaded.importBatch([original])
+        try check(bad.failures.count == 1 && bad.tracks.isEmpty, "拒绝伪装成 WAV 的损坏文件")
+        try FileManager.default.removeItem(at: original)
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
+        samples.frameLength = 800
+        samples.floatChannelData![0].update(repeating: 0, count: 800)
+        try AVAudioFile(forWriting: original, settings: format.settings).write(from: samples)
         guard let imported = await reloaded.importFiles([original]), let copied = reloaded.songs.first?.managedFilename else { throw Failure.failed("复制本地文件") }
         let file = root.appending(path: copied)
         try check(reloaded.songs.first?.title == "original" && reloaded.songs.first?.cover == nil, "无元数据回退到文件名")
@@ -73,6 +82,7 @@ struct ImportChecks {
         try check(reloaded.add(group) && reloaded.search("  MUSE  ").tracks.count == 32 && reloaded.search("月色").playlists == [group], "跨歌单搜索歌手和歌单名，忽略大小写及两端空格")
         try check(reloaded.search("evening").tracks == [rows[0]] && reloaded.search("曲目32").tracks == [rows[31]], "搜索专辑与歌曲")
         try check(reloaded.art(for: rows[0]) == rows[0].cover && reloaded.art(for: rows[1]) == group.cover, "优先曲目封面，再用歌单封面")
+        try check(reloaded.search("qumu32").tracks.contains(rows[31]) && reloaded.search("ys").playlists.contains(group), "拼音全拼和首字母检索")
         reloaded.openVideo(rows[0], in: rows)
         reloaded.videoStarted(rows[1])
         try check(reloaded.recentSongs.isEmpty, "加载中或上一首的迟到回调不记为播放")
@@ -84,6 +94,7 @@ struct ImportChecks {
         reloaded.videoStarted(rows[2])
         let saved = MusicLibrary(folder: root)
         try check(saved.recentSongs == [rows[2]] + rows[3...].reversed() && saved.recentTrackIDs.count == 30, "最近播放限制 30 首，去重置顶，重启恢复顺序")
+        try check(saved.playCounts[rows[2].id] == 2 && saved.frequentSongs.first == rows[2], "跨启动保存播放次数并按频率排序")
         try check(saved.songs.first == rows[0], "带专辑和封面的曲目往返存储")
         reloaded.favorite(rows[2])
         try check(reloaded.video?.liked == true && reloaded.videoRows[2].liked, "视频面板和快照同步收藏变化")

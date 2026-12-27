@@ -132,6 +132,15 @@ struct LibraryArchive {
                 }
             }
         }
+        var linkCount = 0
+        for list in lists {
+            guard let links = list.linkedIDs else { continue }
+            linkCount += links.count
+            guard local || linkCount <= 100000 else { throw Failure.size }
+            let unique = Set(links)
+            guard unique.count == links.count, unique.isSubset(of: songIDs),
+                  unique.isDisjoint(with: list.tracks.map(\.id)) else { throw Failure.invalid }
+        }
     }
 
     private static func validCover(_ data: Data?) -> Bool {
@@ -148,24 +157,25 @@ struct LibraryArchive {
         fileprivate(set) var lists: [Playlist]
         fileprivate(set) var addedLists = 0, addedSongs = 0, missing = 0
         fileprivate(set) var unchanged = 0, conflicts = 0, updated = 0, skipped = 0
-        var hasChanges: Bool { addedLists + addedSongs + updated > 0 }
+        fileprivate(set) var addedLinks = 0
+        var hasChanges: Bool { addedLists + addedSongs + updated + addedLinks > 0 }
     }
 
-    // Songs belong to one playlist. A matching ID may update metadata only,
+    // Each track has one owning record. A matching ID may update metadata only,
     // never move a song, change a URL or replace a device's local audio.
     func plan(against local: [Playlist], preferIncoming: Bool) -> Plan {
         var result = Plan(lists: local)
         var fresh: [Playlist] = []
         var positions: [UUID: Int] = [:]
-        var owners: [UUID: UUID] = [:]
+        var owned: [UUID: Track] = [:]
         for (i, list) in local.enumerated() {
             positions[list.id] = i
-            for track in list.tracks { owners[track.id] = list.id }
+            for track in list.tracks { owned[track.id] = track }
         }
         for incoming in playlists {
             let index = positions[incoming.id]
             var target = index.map { local[$0] } ?? incoming
-            if index == nil { target.tracks = [] }
+            if index == nil { target.tracks = []; target.linkedIDs = nil }
             if target.name != incoming.name || (includesArtwork && target.cover != incoming.cover) {
                 result.conflicts += 1
                 if preferIncoming {
@@ -176,7 +186,8 @@ struct LibraryArchive {
             }
             var byID: [UUID: Int] = [:]
             for (i, song) in target.tracks.enumerated() { byID[song.id] = i }
-            let localLinks = Set(target.tracks.compactMap(\.link))
+            var shared = Set(target.linkedIDs ?? [])
+            let localLinks = Set(target.tracks.compactMap(\.link) + shared.compactMap { owned[$0]?.link })
             for var song in incoming.tracks {
                 if let i = byID[song.id] {
                     let original = target.tracks[i]
@@ -186,7 +197,13 @@ struct LibraryArchive {
                     if original == song { result.unchanged += 1; continue }
                     result.conflicts += 1
                     if preferIncoming { target.tracks[i] = song; result.updated += 1 }
-                } else if owners[song.id] != nil || song.link.map(localLinks.contains) == true {
+                } else if let original = owned[song.id], original.link == song.link {
+                    if shared.insert(song.id).inserted {
+                        if target.linkedIDs == nil { target.linkedIDs = [] }
+                        target.linkedIDs?.append(song.id)
+                        result.addedLinks += 1
+                    } else { result.unchanged += 1 }
+                } else if owned[song.id] != nil || song.link.map(localLinks.contains) == true {
                     result.skipped += 1
                 } else {
                     target.tracks.append(song)
@@ -195,10 +212,27 @@ struct LibraryArchive {
                 }
             }
             if let index { result.lists[index] = target }
-            else if !target.tracks.isEmpty || incoming.tracks.isEmpty { fresh.append(target) }
+            else if !target.tracks.isEmpty || incoming.tracks.isEmpty || !(target.linkedIDs ?? []).isEmpty || incoming.linkedIDs != nil { fresh.append(target) }
         }
         result.addedLists = fresh.count
         result.lists = fresh + result.lists
+        // Resolve shared tracks after all owning records have been merged.
+        let incomingByID = Dictionary(uniqueKeysWithValues: playlists.map { ($0.id, $0) })
+        let records = Dictionary(result.lists.flatMap(\.tracks).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let compatible = Set(playlists.flatMap(\.tracks).compactMap { track -> UUID? in
+            guard let saved = records[track.id], saved.link == track.link else { return nil }
+            return track.id
+        })
+        for i in result.lists.indices {
+            let target = result.lists[i]
+            guard let links = incomingByID[target.id]?.linkedIDs else { continue }
+            let existing = Set(target.tracks.map(\.id) + (target.linkedIDs ?? []))
+            let additions = links.filter { compatible.contains($0) && !existing.contains($0) }
+            if !additions.isEmpty {
+                result.lists[i].linkedIDs = (target.linkedIDs ?? []) + additions
+                result.addedLinks += additions.count
+            }
+        }
         return result
     }
 }

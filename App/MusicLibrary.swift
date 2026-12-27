@@ -193,11 +193,32 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
     private var index: URL { folder.appending(path: "library-v1.json") }
+    private var statsIndex: URL { folder.appending(path: "plays-v1.json") }
+    @Published private(set) var playCounts: [UUID: Int] = [:]
+    var frequentSongs: [Track] {
+        playCounts.keys.compactMap { tracksByID[$0] }.sorted {
+            let lhs = playCounts[$0.id, default: 0], rhs = playCounts[$1.id, default: 0]
+            return lhs == rhs ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : lhs > rhs
+        }
+    }
     private var recentIndex: URL { folder.appending(path: "recent-v1.json") }
     private(set) var songs: [Track] = []
     private(set) var localSongs: [Track] = []
     private(set) var likedSongs: [Track] = []
     private var searchFields: [String] = []
+    private var playlistFields: [String] = []
+    private var phoneticCache: [String: String] = [:]
+
+    private func searchable(_ value: String) -> String {
+        guard !value.utf8.allSatisfy({ $0 < 128 }) else { return value }
+        if let cached = phoneticCache[value] { return cached }
+        let roman = value.applyingTransform(.mandarinToLatin, reverse: false) ?? value
+        let words = roman.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "zh_CN"))
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        let key = value + " " + words.joined() + " " + String(words.compactMap(\.first))
+        phoneticCache[value] = key
+        return key
+    }
     private var lastSearch: (query: String, tracks: [Track], playlists: [Playlist])?
     var recentSongs: [Track] { recentTrackIDs.compactMap { tracksByID[$0] } }
     func art(for song: Track) -> Data? { song.cover ?? covers[song.id] }
@@ -206,7 +227,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard !query.isEmpty else { return ([], []) }
         if let cached = lastSearch, cached.query == query { return (cached.tracks, cached.playlists) }
         let tracks = searchFields.indices.compactMap { searchFields[$0].localizedStandardContains(query) ? songs[$0] : nil }
-        let playlists = lists.filter { $0.name.localizedStandardContains(query) }
+        let playlists = playlistFields.indices.compactMap { playlistFields[$0].localizedStandardContains(query) ? displayLists[$0] : nil }
         lastSearch = (query, tracks, playlists)
         return (tracks, playlists)
     }
@@ -216,7 +237,12 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         songs = lists.flatMap(\.tracks)
         localSongs = songs.filter { $0.link == nil }
         likedSongs = songs.filter(\.liked)
-        searchFields = songs.map { $0.title + " " + $0.artist + " " + ($0.album ?? "") }
+        if phoneticCache.count > songs.count * 4 + lists.count * 2 { phoneticCache.removeAll() }
+        searchFields = songs.map { song in
+            let fields = [song.title, song.artist, song.album ?? ""]
+            return fields.joined(separator: " ") + " " + fields.map(searchable).joined(separator: " ")
+        }
+        playlistFields = lists.map { searchable($0.name) }
         tracksByID.removeAll(keepingCapacity: true)
         covers.removeAll(keepingCapacity: true)
         for list in lists {
@@ -224,6 +250,12 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 tracksByID[track.id] = track
                 covers[track.id] = list.cover
             }
+        }
+        displayLists = lists.map { original in
+            guard let links = original.linkedIDs else { return original }
+            var display = original
+            display.tracks.append(contentsOf: links.compactMap { tracksByID[$0] })
+            return display
         }
     }
 
@@ -255,12 +287,21 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             }
         } catch {
             readOnly = true
-            let hint = hasLocalBackup ? "可从「＋ → 备份与迁移」预览并恢复上一版。" : ""
+            let hint = "请从「＋ → 备份与迁移」恢复或新建资料库。"
             problem = "无法读取音乐库，已暂停写入以保留原文件。\(hint)\n\(error.localizedDescription)"
             return
         }
         rebuildIndex()
         restorePlayback()
+        #if os(macOS)
+        if let data = try? Data(contentsOf: syncIndex), let source = try? JSONDecoder().decode(SyncedFolder.self, from: data) {
+            synced = source
+            scheduleSync()
+        }
+        #endif
+        if let data = try? Data(contentsOf: statsIndex), let counts = try? JSONDecoder().decode([UUID: Int].self, from: data) {
+            playCounts = counts.filter { tracksByID[$0.key] != nil && $0.value > 0 }
+        }
         // History is disposable. A damaged sidecar must never lock the library.
         if let data = try? Data(contentsOf: recentIndex), let ids = try? JSONDecoder().decode([UUID].self, from: data) {
             var seen = Set<UUID>()
@@ -325,12 +366,25 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         catch { problem = "无法保存最近播放，歌曲仍可播放。\n\(error.localizedDescription)" }
     }
 
-    private func remember(_ id: UUID) {
-        guard historyEnabled, tracksByID[id] != nil else { return }
+    private func saveCounts(_ counts: [UUID: Int]) {
+        guard !readOnly, counts != playCounts else { return }
+        do {
+            try JSONEncoder().encode(counts).write(to: statsIndex, options: .atomic)
+            playCounts = counts
+        } catch { problem = "无法保存播放统计。\n\(error.localizedDescription)" }
+    }
+
+    private func remember(_ id: UUID, newPlay: Bool = true) {
+        guard historyEnabled, !readOnly, tracksByID[id] != nil else { return }
+        if newPlay {
+            var counts = playCounts
+            if counts[id, default: 0] < Int.max { counts[id, default: 0] += 1 }
+            saveCounts(counts)
+        }
         saveRecent([id] + recentTrackIDs.filter { $0 != id }.prefix(29))
     }
 
-    func clearRecent() { saveRecent([]) }
+    func clearRecent() { saveRecent([]); saveCounts([:]) }
 
     func openVideo(_ track: Track, in items: [Track], mode: VideoMode? = nil) {
         var seen = Set<UUID>()
@@ -496,6 +550,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         lists = next
         rebuildIndex()
+        saveCounts(playCounts.filter { tracksByID[$0.key] != nil })
         saveRecent(recentTrackIDs.filter { tracksByID[$0] != nil })
         if let id = video?.id {
             if let updated = tracksByID[id] {
@@ -528,12 +583,17 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard readOnly else { throw LibraryArchive.Failure.stale }
         let backup = try await previousLibrary()
         guard readOnly, preview.playlists == backup.playlists else { throw LibraryArchive.Failure.stale }
+        try recoverLibrary(from: backup)
+    }
+
+    func recoverLibrary(from archive: LibraryArchive?) throws {
+        guard readOnly else { throw LibraryArchive.Failure.stale }
         if FileManager.default.fileExists(atPath: index.path) {
             let saved = folder.appending(path: "library-unreadable-\(UUID().uuidString).json")
             try FileManager.default.copyItem(at: index, to: saved)
         }
         readOnly = false
-        do { try commit(backup.playlists) }
+        do { try commit(archive?.playlists ?? []) }
         catch { readOnly = true; throw error }
         problem = nil
         restorePlayback()
@@ -560,9 +620,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 let properties = try source.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard properties.isRegularFile == true, properties.isSymbolicLink != true else { throw LibraryArchive.Failure.audio }
                 try FileManager.default.copyItem(at: source, to: copy)
-                guard let audio = try? AVAudioPlayer(contentsOf: copy), audio.duration > 0, audio.prepareToPlay() else {
-                    throw LibraryArchive.Failure.audio
-                }
+                try AudioImport.validateAudio(copy)
             }.value
             try Task.checkCancellation()
             var next = lists
@@ -676,14 +734,54 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         throw CocoaError(.fileNoSuchFile)
     }
 
-    // A track belongs to exactly one playlist in the v1 schema. Commit before
-    // deleting managed copies, and never remove a file still in another list.
+    private(set) var displayLists: [Playlist] = []
+
+    @discardableResult
+    func link(_ ids: [UUID], to destination: UUID) -> Bool {
+        guard let index = lists.firstIndex(where: { $0.id == destination }) else { return false }
+        do { try setLinks((lists[index].linkedIDs ?? []) + ids, on: destination); return true }
+        catch { problem = error.localizedDescription; return false }
+    }
+
+    func setLinks(_ ids: [UUID], on id: UUID) throws {
+        guard let index = lists.firstIndex(where: { $0.id == id }) else { throw LibraryArchive.Failure.stale }
+        var seen = Set(lists[index].tracks.map(\.id))
+        let valid = ids.filter { tracksByID[$0] != nil && seen.insert($0).inserted }
+        guard valid != (lists[index].linkedIDs ?? []) else { return }
+        var next = lists
+        next[index].linkedIDs = valid.isEmpty ? nil : valid
+        try commit(next)
+    }
+
+    func unlink(_ ids: Set<UUID>, from destination: UUID) {
+        guard let index = lists.firstIndex(where: { $0.id == destination }), let links = lists[index].linkedIDs else { return }
+        let kept = links.filter { !ids.contains($0) }
+        do { try setLinks(kept, on: destination) } catch { problem = error.localizedDescription }
+    }
+
+    // Deleting an owning playlist transfers shared tracks to their first surviving list.
     func remove(playlistID: UUID, trackID: UUID? = nil) -> Bool {
         var next = lists
         guard let i = next.firstIndex(where: { $0.id == playlistID }) else { return false }
         let removed = next[i].tracks.filter { trackID == nil || $0.id == trackID }
-        if trackID == nil { next.remove(at: i) }
-        else { next[i].tracks.removeAll { $0.id == trackID } }
+        if let trackID {
+            guard !removed.isEmpty else { return false }
+            next[i].tracks.removeAll { $0.id == trackID }
+            for j in next.indices where next[j].linkedIDs?.contains(trackID) == true {
+                next[j].linkedIDs?.removeAll { $0 == trackID }
+            }
+        } else {
+            next.remove(at: i)
+            var orphaned = Set(removed.map(\.id))
+            for j in next.indices {
+                guard let links = next[j].linkedIDs else { continue }
+                let transfer = links.filter { orphaned.remove($0) != nil }
+                guard !transfer.isEmpty else { continue }
+                next[j].tracks.append(contentsOf: transfer.compactMap { tracksByID[$0] })
+                let moved = Set(transfer)
+                next[j].linkedIDs = links.filter { !moved.contains($0) }
+            }
+        }
         do { try commit(next) } catch { problem = error.localizedDescription; return false }
         let remaining = Set(songs.compactMap(\.managedFilename))
         for name in Set(removed.compactMap(\.managedFilename)).subtracting(remaining) {
@@ -716,13 +814,153 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    #if os(macOS)
+    @Published private(set) var newRelease: String?
+    @Published private(set) var updateMessage = ""
+    @Published private(set) var checkingUpdates = false
+    @Published var updateDismissed = false
+    var releasePage: URL {
+        URL(string: "https://github.com/smileshy0104/Muse/releases")!.appending(path: "tag/" + (newRelease ?? ""))
+    }
+
+    nonisolated static func versionParts(_ tag: String) -> [Int]? {
+        let value = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let parts = value.components(separatedBy: "-rc.")
+        let numbers = parts[0].components(separatedBy: ".")
+        guard parts.count <= 2, numbers.count == 3 else { return nil }
+        var result: [Int] = []
+        for field in numbers + parts.dropFirst() {
+            guard let number = Int(field), number >= 0, String(number) == field else { return nil }
+            result.append(number)
+        }
+        if result.count == 3 { result.append(Int.max) }
+        return result
+    }
+
+    func checkForUpdates(automatic: Bool) async {
+        guard !checkingUpdates, !automatic || preferences?.bool(forKey: "automaticUpdateChecks") == true else { return }
+        checkingUpdates = true
+        defer { checkingUpdates = false }
+        updateMessage = "正在检查…"
+        struct Release: Decodable { let tag_name: String; let draft: Bool }
+        do {
+            let info = Bundle.main.infoDictionary ?? [:]
+            let channel = info["MuseChannel"] as? String ?? ""
+            let version = (info["CFBundleShortVersionString"] as? String ?? "") + (channel.isEmpty ? "" : "-" + channel)
+            guard var current = Self.versionParts(version) else { throw URLError(.cannotParseResponse) }
+            let url = URL(string: "https://api.github.com/repos/smileshy0104/Muse/releases?per_page=30")!
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.finishTasksAndInvalidate() }
+            let (bytes, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 10))
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            let releases = try JSONDecoder().decode([Release].self, from: bytes)
+            var best: String?
+            for release in releases where !release.draft {
+                guard let parts = Self.versionParts(release.tag_name), !channel.isEmpty || parts.last == Int.max,
+                      current.lexicographicallyPrecedes(parts) else { continue }
+                current = parts
+                best = release.tag_name
+            }
+            newRelease = best
+            updateDismissed = false
+            updateMessage = best == nil ? "当前已是最新版本。" : ""
+        } catch { updateMessage = "暂时无法检查更新，请稍后重试。" }
+    }
+
+    private struct SyncedFolder: Codable {
+        var bookmark: Data
+        var name: String
+        var playlistID: UUID?
+        var stamps: [String: AudioImport.Stamp] = [:]
+    }
+    private var syncIndex: URL { folder.appending(path: "folder-sync.json") }
+    @Published private var synced: SyncedFolder?
+    @Published private(set) var syncMessage = ""
+    @Published private(set) var syncing = false
+    var syncedFolderName: String? { synced?.name }
+    private var syncTask: Task<Void, Never>?
+    private var scheduledSync: Task<Void, Never>?
+
+    func setSyncFolder(_ url: URL?) throws {
+        guard !syncing else { return }
+        guard let url else {
+            if FileManager.default.fileExists(atPath: syncIndex.path) { try FileManager.default.removeItem(at: syncIndex) }
+            synced = nil
+            syncMessage = ""
+            scheduledSync?.cancel()
+            return
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                        includingResourceValuesForKeys: nil, relativeTo: nil)
+        let source = SyncedFolder(bookmark: data, name: url.lastPathComponent)
+        try JSONEncoder().encode(source).write(to: syncIndex, options: .atomic)
+        synced = source
+        scheduleSync()
+    }
+
+    private func scheduleSync() {
+        scheduledSync?.cancel()
+        syncNow()
+        scheduledSync = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(300)) } catch { return }
+                guard self?.synced != nil else { return }
+                self?.syncNow()
+            }
+        }
+    }
+
+    func cancelSync() { syncTask?.cancel() }
+
+    func syncNow() {
+        guard var source = synced, !syncing, importProgress == nil, !readOnly else { return }
+        syncing = true
+        syncMessage = "正在检查新增文件…"
+        syncTask = Task {
+            defer { syncing = false; syncTask = nil }
+            do {
+                var stale = false
+                let url = try URL(resolvingBookmarkData: source.bookmark, options: [.withSecurityScope, .withoutUI],
+                                  relativeTo: nil, bookmarkDataIsStale: &stale)
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                if stale {
+                    source.bookmark = try url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                                                          includingResourceValuesForKeys: nil, relativeTo: nil)
+                }
+                let job = AudioImport(destination: folder, existing: [], roots: [url])
+                var changes = await job.changes(since: source.stamps)
+                try Task.checkCancellation()
+                guard importProgress == nil else { syncMessage = "正在导入其他歌曲，稍后自动重试。"; return }
+                let result = await importBatch(changes.files, roots: [], appendingTo: source.playlistID, name: source.name)
+                try Task.checkCancellation()
+                if !changes.files.isEmpty && result.playlistID == nil && result.duplicates + result.failures.count < changes.files.count {
+                    syncMessage = "同步未能保存，稍后自动重试。"
+                    return
+                }
+                for failure in result.failures { changes.stamps.removeValue(forKey: failure.url.path) }
+                source.playlistID = result.playlistID ?? source.playlistID
+                source.stamps = changes.stamps
+                try JSONEncoder().encode(source).write(to: syncIndex, options: .atomic)
+                synced = source
+                let errors = changes.failures + result.failures
+                syncMessage = "新增 \(result.tracks.count) 首 · 失败 \(errors.count) 项 · \(Date.now.formatted(date: .omitted, time: .shortened))"
+                if let first = errors.first { syncMessage += "\n\(first.url.lastPathComponent) · \(first.reason)" }
+            } catch is CancellationError { syncMessage = "已取消本次同步。" }
+            catch { syncMessage = "无法同步，请重新选择文件夹。\n\(error.localizedDescription)" }
+        }
+    }
+    #endif
+
     @Published private(set) var importProgress: AudioImport.Progress?
 
     func importFiles(_ urls: [URL]) async -> UUID? {
         await importBatch(urls).playlistID
     }
 
-    func importBatch(_ urls: [URL], roots: [URL]? = nil, appendingTo playlistID: UUID? = nil) async -> AudioImport.Result {
+    func importBatch(_ urls: [URL], roots: [URL]? = nil, appendingTo playlistID: UUID? = nil, name: String? = nil) async -> AudioImport.Result {
         guard !urls.isEmpty, importProgress == nil else { return AudioImport.Result() }
         guard !readOnly else {
             problem = "资料库当前只读，请先恢复资料库。"
@@ -745,7 +983,7 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
                     return batch
                 } catch { problem = "无法更新歌单。\n\(error.localizedDescription)" }
             } else {
-                let title = "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened)
+                let title = name ?? "本地音乐 · " + Date.now.formatted(date: .numeric, time: .shortened)
                 let list = Playlist(name: title, tracks: batch.tracks)
                 if add(list) {
                     batch.playlistID = list.id
@@ -849,10 +1087,12 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player?.delegate = nil
         player?.stop()
         player = nil
+        countedPlayback = false
         playing = false
         playbackNotice = nil
     }
 
+    private var countedPlayback = false
     private func resume(_ audio: AVAudioPlayer) throws {
         #if os(iOS)
         try AVAudioSession.sharedInstance().setCategory(.playback)
@@ -861,12 +1101,31 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard audio.play() else { throw CocoaError(.fileReadCorruptFile) }
         if video != nil { closeVideo() }
         playing = true
-        if let id = current?.id { remember(id) }
+        if let id = current?.id { remember(id, newPlay: !countedPlayback); countedPlayback = true }
         checkpoint()
         scheduleCheckpoints()
     }
 
-    private func load(_ track: Track, autoplay: Bool = true) {
+    private var failedPlaybackIDs = Set<UUID>()
+    private var skipTask: Task<Void, Never>?
+
+    private func skipUnavailable(_ track: Track) {
+        stopPlayer()
+        failedPlaybackIDs.insert(track.id)
+        if sleepTimer != .endOfTrack, let next = queue.neighbor(forward: true), !failedPlaybackIDs.contains(next.id) {
+            queue.select(next.id)
+            skipTask = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self, self.current?.id == next.id, self.player == nil, self.failedPlaybackIDs.contains(track.id) else { return }
+                self.load(next, recovering: true)
+            }
+        } else {
+            _ = stopAfterTrack()
+            playbackNotice = "无法播放「\(track.title)」，请检查文件或切换曲目。"
+        }
+    }
+
+    private func load(_ track: Track, autoplay: Bool = true, recovering: Bool = false) {
+        if !recovering { skipTask?.cancel(); failedPlaybackIDs.removeAll() }
         stopPlayer()
         guard let name = track.managedFilename else { return }
         do {
@@ -876,7 +1135,9 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
             guard audio.duration > 0, !autoplay || audio.prepareToPlay() else { throw CocoaError(.fileReadCorruptFile) }
             player = audio
             if autoplay { try resume(audio) }
+            if recovering { playbackNotice = "已跳过 \(failedPlaybackIDs.count) 首无法播放的歌曲。" }
         } catch {
+            if autoplay && player == nil { skipUnavailable(track); return }
             stopPlayer()
             playbackNotice = "无法播放「\(track.title)」，请检查文件或切换曲目。"
         }
@@ -911,6 +1172,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func pause() {
+        skipTask?.cancel()
+        failedPlaybackIDs.removeAll()
         checkpointTask?.cancel()
         player?.pause()
         playing = false
@@ -930,10 +1193,11 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
         Task { @MainActor [weak self] in
             guard let self, self.player === audio, self.playing else { return }
             self.playing = false
-            guard flag else { self.playbackNotice = "音频播放中断，请检查文件。"; return }
+            if !flag, let current = self.current { self.skipUnavailable(current); return }
             if !self.stopAfterTrack(), let next = self.queue.neighbor(forward: true, automatic: true) {
                 self.choose(next)
             } else {
+                self.countedPlayback = false
                 audio.currentTime = 0
                 self.checkpointTask?.cancel()
                 self.checkpoint()
@@ -944,8 +1208,8 @@ final class MusicLibrary: NSObject, ObservableObject, AVAudioPlayerDelegate {
     nonisolated func audioPlayerDecodeErrorDidOccur(_ audio: AVAudioPlayer, error: Error?) {
         Task { @MainActor [weak self] in
             guard let self, self.player === audio else { return }
-            self.stopPlayer()
-            self.playbackNotice = "音频解码失败，请切换曲目。"
+            if self.playing, let current = self.current { self.skipUnavailable(current) }
+            else { self.stopPlayer(); self.playbackNotice = "音频解码失败，请切换曲目。" }
         }
     }
 

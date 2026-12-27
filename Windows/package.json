@@ -1,6 +1,6 @@
 {
   "name": "muse-windows",
-  "version": "1.0.0-rc.4",
+  "version": "1.0.0-rc.5",
   "private": true,
   "description": "Muse Windows desktop client",
   "main": "main.cjs",
@@ -22,6 +22,7 @@
     "files": [
       "main.cjs",
       "audio-import.cjs",
+      "library-files.cjs",
       "preload.cjs",
       "renderer/**"
     ],

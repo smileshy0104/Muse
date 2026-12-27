@@ -1,0 +1,30 @@
+name: Muse checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  apple:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Apple targets without audio output
+        run: |
+          result=0
+          MUSE_NO_AUDIO_OUTPUT=1 bash Scripts/check.sh || result=$?
+          test "$result" -eq 2
+          for group in core macos ios; do
+            grep -q "^通过 .*($group.log)" .build/muse-checks/summary.txt
+          done
+      - run: bash Scripts/build-mac.sh
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test Scripts/WindowsChecks.cjs
+      - run: node Windows/prepare.cjs
+      - run: node --check Windows/windows-runtime.js
+      - run: node --check Windows/main.cjs
+      - run: node --check Windows/preload.cjs

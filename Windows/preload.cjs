@@ -1,8 +1,9 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("museWindows", {
   platform: "windows",
-  scanAudio: source => {
-    if (['files', 'folder', 'retry'].includes(source)) return ipcRenderer.invoke('muse:scan-audio', source);
+  libraryFile: (operation, name, value) => ipcRenderer.sendSync('muse:library', operation, name, value),
+  scanAudio: (source, retryURLs) => {
+    if (['files', 'folder', 'retry', 'attach'].includes(source)) return ipcRenderer.invoke('muse:scan-audio', source, retryURLs);
   },
   cancelScan: () => ipcRenderer.send('muse:cancel-scan'),
   onProgress: callback => {
@@ -26,6 +27,7 @@ contextBridge.exposeInMainWorld("museWindows", {
   resolveShort: url => ipcRenderer.invoke("muse:resolve-short", url),
   captions: url => ipcRenderer.invoke('muse:captions', url),
   captionLogin: () => ipcRenderer.invoke('muse:caption-login'),
+  updates: () => ipcRenderer.invoke('muse:updates'),
   exportBackup: payload => ipcRenderer.invoke("muse:export-backup", payload),
   importBackup: () => ipcRenderer.invoke("muse:import-backup"),
   onCommand: callback => {

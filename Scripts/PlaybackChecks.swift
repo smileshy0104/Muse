@@ -136,6 +136,10 @@ import AVFoundation
         library.toggleMute()
         try check(library.volume == 0.35, "恢复静音前音量")
         if CommandLine.arguments.contains("--no-output") { return }
+        let missing = Track(title: "文件丢失", artist: "", source: .file(UUID().uuidString + ".wav"))
+        library.play(missing, in: [missing, a])
+        try await waitFor { library.playing }
+        try check(library.playing && library.current == a && library.playbackNotice != nil, "文件缺失时跳到下一首并提示")
         library.play(a, in: list.tracks)
         try check(library.playing && abs(library.duration - 1.5) < 0.02, "AVAudioPlayer 加载并启动静音 WAV")
         try check(library.recentSongs == [a], "启动本地播放后记录历史")

@@ -10,7 +10,7 @@ const { scanAudio } = require('../Windows/audio-import.cjs');
 
 const library = { crypto: webcrypto, URL };
 vm.runInNewContext(fs.readFileSync(require.resolve('../Windows/library.js'), 'utf8'), library);
-const { createLibraryStore, mergeVideoArchive } = library;
+const { createLibraryStore, mergeArchive } = library;
 const state = { tracks: [], mixes: [{ name: '歌单', ids: [] }], order: [], recent: [], favorites: [], current: null, pos: 0 };
 const video = { title: '演唱会', source: { video: { _0: 'https://www.bilibili.com/video/BV1GJ411x7h7/?p=1&t=10', start: 10 } } };
 const archive = { format: 'Muse', version: 1, playlists: [{ name: '歌单', tracks: [video] }] };
@@ -39,7 +39,7 @@ test('保存失败时资料库和内存都保留原状态', () => {
     if (name === key) throw Error('No space');
     write(name, value);
   };
-  const plan = mergeVideoArchive(state, archive, () => false);
+  const plan = mergeArchive(state, archive, () => false);
   assert.equal(store.persist(plan.next), false);
   assert.equal(state.tracks.length, 0);
   assert.equal(state.mixes[0].ids.length, 0);
@@ -107,20 +107,20 @@ test('恢复单歌单的旧库时过滤失效收藏、历史和队列引用', ()
 });
 
 test('重复合并只新增同歌单中的新分曲，拒绝错误链接和版本', () => {
-  const merged = mergeVideoArchive(state, archive, () => false);
+  const merged = mergeArchive(state, archive, () => false);
   assert.equal(merged.added, 1);
   assert.equal(merged.next.mixes.length, 1);
-  const again = mergeVideoArchive(merged.next, archive, () => false);
+  const again = mergeArchive(merged.next, archive, () => false);
   assert.equal(again.duplicates, 1);
   assert.equal(again.added, 0);
   const expanded = structuredClone(archive);
   const other = structuredClone(video);
   other.source.video.start = 22;
   expanded.playlists[0].tracks.push(other);
-  assert.equal(mergeVideoArchive(again.next, expanded, () => false).added, 1);
+  assert.equal(mergeArchive(again.next, expanded, () => false).added, 1);
   other.source.video._0 = 'https://example.org/';
-  assert.throws(() => mergeVideoArchive(state, expanded, () => false));
-  assert.throws(() => mergeVideoArchive(state, { ...archive, version: 99 }, () => false));
+  assert.throws(() => mergeArchive(state, expanded, () => false));
+  assert.throws(() => mergeArchive(state, { ...archive, version: 99 }, () => false));
 });
 
 test('文件夹递归扫描、特殊字符、相同内容、部分失败和取消', async t => {
@@ -140,6 +140,55 @@ test('文件夹递归扫描、特殊字符、相同内容、部分失败和取�
   assert.ok(result.files.some(file => file.url.includes('%231%25')));
   const cancelled = await scanAudio([root], abort.signal, () => abort.abort());
   assert.equal(cancelled.files.length, 0);
+});
+
+test('稳定版跳过候选版，候选版按数字比较且忽略草稿和无效标签', () => {
+  const releases = [{ tag_name: 'v1.0.0-rc.10' }, { tag_name: 'v2.0.0/other' }, { tag_name: 'v3.0.0', draft: true }];
+  assert.equal(library.newestRelease('1.0.0-rc.5', releases), 'v1.0.0-rc.10');
+  assert.equal(library.newestRelease('0.9.0', releases), null);
+  releases.push({ tag_name: 'v1.0.0' });
+  assert.equal(library.newestRelease('1.0.0-rc.5', releases), 'v1.0.0');
+});
+
+test('磁盘迁移保留旧库，主库损坏且无上一版时可安全重建', t => {
+  const { libraryFiles } = require('../Windows/library-files.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-store-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const access = libraryFiles(root);
+  const { storage, key } = fixture();
+  const open = () => createLibraryStore(storage, () => {}, (...args) => ({ value: access(...args) }));
+  const store = open();
+  assert.equal(store.restore().pos, 0);
+  assert.ok(store.persist({ ...state, pos: 25 }));
+  assert.equal(open().restore().pos, 25);
+  assert.equal(JSON.parse(storage.getItem(key)).pos, 0);
+  access('write', 'library', 'broken');
+  access('remove', 'previous');
+  const damaged = open();
+  assert.equal(damaged.restore(), null);
+  assert.ok(!damaged.recover());
+  assert.ok(damaged.recover(state));
+  assert.equal(access('read', 'unreadable'), 'broken');
+  assert.ok(open().restore());
+  assert.throws(() => access('write', '../other', 'invalid'));
+});
+
+test('跨歌单本地曲目备份保留收藏和歌词，恢复后可按名称关联', () => {
+  const lyrics = { lines: [{ milliseconds: 0, text: '测试' }] };
+  const local = { id: 0, title: '音频', kind: '本地', artist: '演示', archiveID: webcrypto.randomUUID(), lyrics, url: 'file:///D:/private.wav' };
+  const mixes = ['歌单', '通勤'].map(name => ({ archiveID: webcrypto.randomUUID(), name, ids: [0] }));
+  const backup = library.exportLibrary({ tracks: [local], mixes, favorites: [0] });
+  assert.ok(!JSON.stringify(backup).includes('private.wav'));
+  const { next, linked, missing } = mergeArchive(state, backup, () => true);
+  assert.equal(missing, 1);
+  assert.equal(linked, 1);
+  assert.equal(next.tracks[0].url, '');
+  assert.deepEqual(next.tracks[0].lyrics, lyrics);
+  assert.equal(next.favorites[0], 0);
+  assert.equal(next.mixes[1].ids[0], 0);
+  assert.equal(mergeArchive(next, backup, () => true).added, 0);
+  const plan = library.planAudioImport(next.tracks, [{ url: 'file:///E:/test.wav', title: '音频', digest: 'a' }]);
+  assert.equal(plan.replacements[0].original, next.tracks[0]);
 });
 
 test('B 站元数据短暂断网后重试一次，停止播放后丢弃重试', async () => {

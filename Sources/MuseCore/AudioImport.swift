@@ -1,4 +1,6 @@
 import Foundation
+import AVFoundation
+import CryptoKit
 import UniformTypeIdentifiers
 
 /// A picked folder grants access to its descendants only while its scope is held.
@@ -25,7 +27,7 @@ struct AudioImport {
     let existing: [URL]
     let roots: [URL]
 
-    private func scan(_ urls: [URL], failures: inout [Failure]) -> [URL] {
+    func scan(_ urls: [URL], failures: inout [Failure]) -> [URL] {
         let manager = FileManager.default
         var files: [URL] = []
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .contentTypeKey]
@@ -64,6 +66,50 @@ struct AudioImport {
         return size
     }
 
+    // A short sample narrows equal-size buckets. A match still requires byte equality.
+    private func sample(_ url: URL, size: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(max(0, size / 2 - 2048)))
+        let bytes = try handle.read(upToCount: 4096) ?? Data()
+        return Data(SHA256.hash(data: bytes))
+    }
+
+    struct Stamp: Codable, Equatable {
+        let size: Int
+        let modified: Date
+    }
+
+    struct Changes {
+        var files: [URL] = []
+        var stamps: [String: Stamp] = [:]
+        var failures: [Failure] = []
+    }
+
+    func changes(since previous: [String: Stamp]) async -> Changes {
+        var changes = Changes()
+        let files = scan(roots, failures: &changes.failures)
+        for file in files {
+            if Task.isCancelled { break }
+            do {
+                let info = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let stamp = Stamp(size: info.fileSize ?? 0, modified: info.contentModificationDate ?? .distantPast)
+                changes.stamps[file.path] = stamp
+                if previous[file.path] != stamp { changes.files.append(file) }
+            } catch { changes.failures.append(Failure(url: file, reason: error.localizedDescription)) }
+        }
+        return changes
+    }
+
+    static func validateAudio(_ url: URL) throws {
+        guard let file = try? AVAudioFile(forReading: url), file.length > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 2048),
+              (try? file.read(into: buffer)) != nil, buffer.frameLength > 0,
+              let player = try? AVAudioPlayer(contentsOf: url), player.duration > 0 else {
+            throw LibraryArchive.Failure.audio
+        }
+    }
+
     func run(_ urls: [URL], progress: @MainActor (Progress) -> Void,
              read: @escaping @Sendable (URL, String) async -> Track) async -> Result {
         let scopes = roots.filter { $0.startAccessingSecurityScopedResource() }
@@ -77,6 +123,7 @@ struct AudioImport {
             if Task.isCancelled { return result }
             if let size = try? fileSize(url) { bySize[size, default: []].append(url) }
         }
+        var buckets: [Int: [Data: [URL]]] = [:]
         await withTaskGroup(of: (Int, Track).self) { group in
             var ordered = [Track?](repeating: nil, count: files.count)
             var active = 0
@@ -87,11 +134,29 @@ struct AudioImport {
                 let copy = destination.appending(path: UUID().uuidString + "." + source.pathExtension)
                 do {
                     let size = try fileSize(source)
-                    if bySize[size]?.contains(where: { manager.contentsEqual(atPath: source.path, andPath: $0.path) }) == true {
+                    var matches = bySize[size] ?? []
+                    if matches.count >= 4 {
+                        if buckets[size] == nil {
+                            var index: [Data: [URL]] = [:]
+                            for url in matches {
+                                if Task.isCancelled { break }
+                                if let key = try? sample(url, size: size) { index[key, default: []].append(url) }
+                            }
+                            buckets[size] = index
+                        }
+                        if Task.isCancelled { break }
+                        matches = buckets[size]?[try sample(source, size: size)] ?? []
+                    }
+                    if matches.contains(where: { manager.contentsEqual(atPath: source.path, andPath: $0.path) }) {
                         result.duplicates += 1
                         continue
                     }
                     try manager.copyItem(at: source, to: copy)
+                    try Self.validateAudio(copy)
+                    if buckets[size] != nil {
+                        let key = try sample(copy, size: size)
+                        buckets[size]?[key, default: []].append(copy)
+                    }
                     bySize[size, default: []].append(copy)
                     if active >= 3, let (index, track) = await group.next() {
                         ordered[index] = track

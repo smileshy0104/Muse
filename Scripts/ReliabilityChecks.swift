@@ -17,9 +17,45 @@ import Combine
         try await testRecovery(root.appending(path: "recovery"))
         try await testBatch(root.appending(path: "batch"))
         try testSearch(root.appending(path: "search"))
+        try await testSync(root.appending(path: "sync"))
+        let rc = MusicLibrary.versionParts("v1.0.0-rc.5")!
+        try check(rc.lexicographicallyPrecedes(MusicLibrary.versionParts("1.0.0-rc.10")!) &&
+                  rc.lexicographicallyPrecedes(MusicLibrary.versionParts("1.0.0")!) &&
+                  MusicLibrary.versionParts("v1.0.0/other") == nil, "检查更新按数字比较候选版与正式版")
         if !CommandLine.arguments.contains("--no-output") {
             try await testPlayback(root.appending(path: "playback"))
         }
+    }
+
+    static func testSync(_ root: URL) async throws {
+        let input = root.appending(path: "音乐", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
+        let library = MusicLibrary(folder: root.appending(path: "library"))
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        func clip(_ i: Int) throws {
+            let url = input.appending(path: "clip-\(i).wav")
+            let buffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 800)!
+            buffer.frameLength = 800
+            buffer.floatChannelData![0].update(repeating: Float(i) * 0.0001, count: 800)
+            try AVAudioFile(forWriting: url, settings: fmt.settings).write(from: buffer)
+        }
+        func waitSync() async throws {
+            for _ in 0..<200 where library.syncing { try await Task.sleep(for: .milliseconds(25)) }
+            guard !library.syncing else { throw Failure.failed("同步超时") }
+        }
+        for i in 0..<6 { try clip(i) }
+        try library.setSyncFolder(input)
+        await Task.yield()
+        try await waitSync()
+        try check(library.songs.count == 6, "同步文件夹首次扫描导入六个等长音频")
+        try clip(6)
+        try FileManager.default.moveItem(at: input.appending(path: "clip-0.wav"), to: input.appending(path: "new.wav"))
+        try FileManager.default.removeItem(at: input.appending(path: "clip-1.wav"))
+        library.syncNow()
+        try await waitSync()
+        try check(library.lists.count == 1 && library.songs.count == 7, "增量同步跳过改名的重复音乐并保留已导入副本")
+        try library.setSyncFolder(nil)
+        try check(library.syncedFolderName == nil, "停止同步清理目录授权")
     }
 
     static func testPrivacy(_ folder: URL) throws {
@@ -70,6 +106,12 @@ import Combine
         guard let copy = files.first(where: { $0.lastPathComponent.hasPrefix("library-unreadable-") }) else { throw Failure.failed("保留损坏文件") }
         try check(try Data(contentsOf: copy) == broken, "恢复保留原始损坏文件")
         try check(!damaged.readOnly && MusicLibrary(folder: folder).lists == recovery.playlists, "恢复成功后重启可读")
+        let external = try LibraryArchive.decode(LibraryArchive.encode(damaged.lists))
+        try FileManager.default.removeItem(at: previous)
+        try broken.write(to: index, options: .atomic)
+        let locked = MusicLibrary(folder: folder)
+        try locked.recoverLibrary(from: external)
+        try check(!locked.readOnly && MusicLibrary(folder: folder).lists == external.playlists, "缺少上一版时可以从外部备份恢复")
         let absent = Track(title: "待找回", artist: "Muse", source: .file(UUID().uuidString + ".wav"))
         let local = Playlist(name: "本地", tracks: [absent])
         try check(damaged.add(local) && damaged.remove(playlistID: local.id), "恢复后允许继续修改")
@@ -104,7 +146,14 @@ import Combine
         let nested = input.appending(path: "disc2", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         let single = nested.appending(path: "extra.wav")
-        try Data([1, 2, 3, 4]).write(to: single)
+        func writeClip(_ url: URL, value: Float) throws {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+            let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 400)!
+            samples.frameLength = 400
+            samples.floatChannelData![0].update(repeating: value, count: 400)
+            try AVAudioFile(forWriting: url, settings: format.settings).write(from: samples)
+        }
+        try writeClip(single, value: 0)
         try FileManager.default.copyItem(at: single, to: nested.appending(path: "same.wav"))
         try FileManager.default.copyItem(at: sources[2], to: input.appending(path: "renamed.wav"))
         try Data([4]).write(to: input.appending(path: "cover.jpg"))
@@ -112,7 +161,7 @@ import Combine
         let partial = await library.importBatch([input, absent])
         try check(partial.tracks.map(\.title) == ["extra"] && partial.duplicates == 2 && partial.failures.count == 1,
                   "递归导入跳过非音频、符号链接、同批和已有的重复内容，保留成功项")
-        try Data([5, 6, 7, 8]).write(to: absent)
+        try writeClip(absent, value: 0.0001)
         let retry = await library.importBatch(partial.failures.map(\.url), appendingTo: partial.playlistID)
         try check(retry.tracks.count == 1 && retry.failures.isEmpty && library.songs.count == 11 &&
                   retry.playlistID == partial.playlistID && library.lists.count == 2 &&

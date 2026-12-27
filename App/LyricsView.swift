@@ -25,9 +25,9 @@ struct SongInfo: View {
                             }
                         }
                         if let album = track.album { LabeledContent("专辑", value: album) }
-                        if let list = library.lists.first(where: { $0.tracks.contains { $0.id == trackID } }) {
-                            LabeledContent("歌单", value: list.name)
-                        }
+                        let lists = library.displayLists.filter { $0.tracks.contains { $0.id == trackID } }
+                        LabeledContent("歌单", value: lists.map(\.name).joined(separator: "、"))
+                        LabeledContent("播放次数", value: String(library.playCounts[trackID, default: 0]))
                         if let link = track.link {
                             LabeledContent("来源", value: "B 站")
                             if let position = track.positionLabel { LabeledContent("播放起点", value: position) }

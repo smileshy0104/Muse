@@ -151,6 +151,19 @@ import AVFoundation
         var badSong = missing!
         badSong.lyrics = Lyrics(lines: [lyrics.lines[0], lyrics.lines[0]])
         try reject([Playlist(name: "错误歌词", tracks: [badSong])], "拒绝无序或重复时间点")
-        try check(second.remove(playlistID: second.lists.last!.id) && FileManager.default.fileExists(atPath: audio.path) && !FileManager.default.fileExists(atPath: destination.appending(path: linked).path), "删除迁移歌单只清理关联副本，保留原件")
+        let shared = Playlist(name: "通勤", tracks: [])
+        let owner = second.lists.last!.id
+        try check(second.add(shared) && second.link([song.id, song.id], to: shared.id), "批量添加到空歌单")
+        var standalone = second.displayLists.first!
+        standalone.linkedIDs = nil
+        let singleList = try LibraryArchive.decode(LibraryArchive.encode([standalone]))
+        let planForExisting = singleList.plan(against: Array(second.lists.dropFirst()), preferIncoming: false)
+        try check(planForExisting.addedLinks == 1 && planForExisting.addedSongs == 0, "单独导出共享歌单后重新关联已有音源")
+        let backup = try LibraryArchive.decode(LibraryArchive.encode(second.lists))
+        let other = MusicLibrary(folder: root.appending(path: "linked"))
+        try other.merge(backup, previewedAgainst: [], preferIncoming: false)
+        try check(other.songs.count == 3 && other.displayLists.first?.tracks.first?.id == song.id, "跨设备恢复共享引用且没有重复歌曲")
+        try check(second.remove(playlistID: owner) && second.track(id: song.id)?.managedFilename == linked, "删除原歌单保留共享歌曲和音频")
+        try check(second.remove(playlistID: shared.id) && FileManager.default.fileExists(atPath: audio.path) && !FileManager.default.fileExists(atPath: destination.appending(path: linked).path), "删除迁移歌单只清理关联副本，保留原件")
     }
 }

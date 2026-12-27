@@ -30,9 +30,13 @@ struct TransferSheet: View {
     @MuseState private var failure: String?
     @MuseState private var message: String?
 
+    @MuseState private var rebuilding = false
+
     private var selection: [Playlist] {
         guard let playlistID else { return library.lists }
-        return library.lists.filter { $0.id == playlistID }
+        guard var list = library.displayLists.first(where: { $0.id == playlistID }) else { return [] }
+        list.linkedIDs = nil
+        return [list]
     }
 
     var body: some View {
@@ -61,7 +65,11 @@ struct TransferSheet: View {
                         }
                         Section {
                             Button("选择 Muse 备份或歌单", systemImage: "square.and.arrow.down") { picking = true }
-                                .disabled(busy || library.readOnly)
+                                .disabled(busy)
+                            if library.readOnly {
+                                Button("保留损坏文件并新建资料库", role: .destructive) { rebuilding = true }
+                                    .disabled(busy)
+                            }
                         } header: { Text("导入与合并") } footer: {
                             Text("可通过 iCloud Drive 或隔空投送传递文件。选择后先预览，确认前不会修改资料库。不会自动同步或删除本机歌曲。")
                         }
@@ -78,6 +86,15 @@ struct TransferSheet: View {
             }
         }
         .interactiveDismissDisabled(busy)
+        .confirmationDialog("保留原清单并从空资料库开始？", isPresented: $rebuilding, titleVisibility: .visible) {
+            Button("新建资料库", role: .destructive) {
+                do {
+                    try library.recoverLibrary(from: nil)
+                    failure = nil
+                    message = "已新建资料库，损坏的清单已单独保留。"
+                } catch { failure = error.localizedDescription }
+            }
+        }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.json]) { result in
             busy = true
             failure = nil
@@ -143,22 +160,24 @@ struct TransferSheet: View {
             LabeledContent("新增", value: "\(plan.addedLists) 个歌单 · \(plan.addedSongs) 首")
             LabeledContent("相同曲目", value: "\(plan.unchanged) 首")
             LabeledContent("待关联本地音频", value: "\(plan.missing) 首")
-            if plan.skipped > 0 { Text("跳过 \(plan.skipped) 首：位置重复、来源不同或已属于其他歌单。") }
+            if plan.skipped > 0 { Text("跳过 \(plan.skipped) 首：位置重复或来源不同。") }
             if plan.conflicts > 0 {
                 Toggle("用文件中的信息更新 \(plan.conflicts) 项差异", isOn: $preferIncoming)
                 Text("默认保留本机信息。开启后，文件中的歌单名称、歌曲信息、收藏、封面和歌词会覆盖对应记录，包括取消收藏或清空歌词。不会替换音源。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if localBackup && library.readOnly {
-                Text("当前清单无法读取。恢复会保留损坏文件的副本，并以上一版清单重新启用写入。")
-                Button("确认恢复上一版") {
+            if plan.addedLinks > 0 { LabeledContent("新增歌单关联", value: "\(plan.addedLinks) 项") }
+            if library.readOnly {
+                Text("当前清单无法读取。恢复会保留损坏文件的副本，使用预览中的清单重新启用写入。")
+                Button(localBackup ? "确认恢复上一版" : "从备份恢复资料库") {
                     busy = true
                     Task { @MainActor in
                         defer { busy = false }
                         do {
-                            try await library.recoverPrevious(input)
+                            if localBackup { try await library.recoverPrevious(input) }
+                            else { try library.recoverLibrary(from: input) }
                             failure = nil
-                            message = "已恢复上一版，原文件已单独保留。"
+                            message = "已恢复资料库，原文件已单独保留。"
                             archive = nil
                         } catch { failure = error.localizedDescription }
                     }
@@ -169,7 +188,7 @@ struct TransferSheet: View {
             }
         } header: { Text(localBackup ? "上一版 · 本次变更" : "本次变更") }
         Section("文件内的歌单") {
-            ForEach(input.playlists) { list in LabeledContent(list.name, value: "\(list.tracks.count) 首") }
+            ForEach(input.playlists) { list in LabeledContent(list.name, value: "\(list.tracks.count + (list.linkedIDs?.count ?? 0)) 首") }
         }
     }
 
@@ -178,7 +197,7 @@ struct TransferSheet: View {
         let plan = input.plan(against: snapshot, preferIncoming: preferIncoming)
         do {
             try library.merge(input, previewedAgainst: snapshot, preferIncoming: preferIncoming)
-            message = "已新增 \(plan.addedSongs) 首，更新 \(plan.updated) 项。\(plan.missing) 首待关联音频。"
+            message = "已新增 \(plan.addedSongs) 首，关联 \(plan.addedLinks) 首，更新 \(plan.updated) 项。\(plan.missing) 首待关联音频。"
             archive = nil
             snapshot = []
             failure = nil

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MuseSettings: View {
     @ObservedObject var library: MusicLibrary
@@ -12,6 +13,10 @@ struct MuseSettings: View {
     @AppStorage("biliQuality") private var quality = MusicLibrary.BiliQuality.best
     @AppStorage("animateArtwork") private var animateArtwork = true
     #if os(macOS)
+    @MuseState private var choosingFolder = false
+    @AppStorage("desktopLyrics") private var desktopLyrics = false
+    @AppStorage("desktopLyricsSize") private var lyricsSize = 26.0
+    @AppStorage("automaticUpdateChecks") private var automaticUpdates = false
     @AppStorage("notchAlwaysVisible") private var alwaysVisible = false
     #endif
     @MuseState private var clearHistory = false
@@ -36,6 +41,11 @@ struct MuseSettings: View {
                     Toggle("沉浸页动态背景", isOn: $animateArtwork)
                     #if os(macOS)
                     Toggle("刘海两侧常驻封面和播放状态", isOn: $alwaysVisible)
+                    Toggle("桌面歌词", isOn: $desktopLyrics)
+                    if desktopLyrics {
+                        Slider(value: $lyricsSize, in: 16...36, step: 1) { Text("歌词字号 \(Int(lyricsSize))") }
+                        Text("使用歌曲的本地 LRC 歌词，空白时段显示歌名。").font(.caption)
+                    }
                     #endif
                 } header: { Text("播放") } footer: {
                     Text("恢复后保持暂停。关闭续播会删除本机的续播记录，不会中断当前播放。")
@@ -63,13 +73,37 @@ struct MuseSettings: View {
                     Text("来源和音质在下次加载时生效。优先纯音频在开播前无法加载音轨时会转为视频。仅纯音频可避免视频流量。播放中断时可点重试。")
                 }
                 Section {
-                    Toggle("记录最近播放", isOn: Binding(get: { library.historyEnabled }, set: library.setHistoryEnabled))
-                    Button("清空最近播放（\(library.recentTrackIDs.count)）", role: .destructive) { clearHistory = true }
-                        .disabled(library.recentTrackIDs.isEmpty)
+                    Toggle("记录最近播放和播放次数", isOn: Binding(get: { library.historyEnabled }, set: library.setHistoryEnabled))
+                    Button("清空播放记录与统计（\(library.recentTrackIDs.count)）", role: .destructive) { clearHistory = true }
+                        .disabled(library.recentTrackIDs.isEmpty && library.playCounts.isEmpty)
                     NavigationLink { privacy } label: { Label("隐私与数据", systemImage: "hand.raised") }
                 } header: { Text("隐私") } footer: {
                     Text("关闭记录不会清除之前的历史。最近播放和本地续播分别保存。")
                 }
+                #if os(macOS)
+                Section {
+                    if let name = library.syncedFolderName {
+                        LabeledContent("音乐文件夹", value: name)
+                        if !library.syncMessage.isEmpty { Text(library.syncMessage).font(.callout).foregroundStyle(.secondary) }
+                        if library.syncing { Button("取消本次同步") { library.cancelSync() } }
+                        else {
+                            Button("立即同步") { library.syncNow() }.disabled(library.importProgress != nil)
+                            Button("停止同步", role: .destructive) {
+                                do { try library.setSyncFolder(nil) } catch { failure = error.localizedDescription }
+                            }
+                        }
+                    }
+                    Button(library.syncedFolderName == nil ? "选择音乐文件夹" : "更换文件夹") { choosingFolder = true }
+                        .disabled(library.syncing || library.readOnly)
+                } header: { Text("文件夹同步") } footer: {
+                    Text("启动时和运行期间每 5 分钟检查一次，在歌单中添加新音频。移动或删除源文件后，已导入的副本会保留。")
+                }
+                .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+                    do { try library.setSyncFolder(result.get()) }
+                    catch CocoaError.userCancelled { }
+                    catch { failure = error.localizedDescription }
+                }
+                #endif
                 Section("关于") {
                     HStack(spacing: 12) {
                         Prints.mark.resizable().frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 12))
@@ -79,6 +113,14 @@ struct MuseSettings: View {
                         }
                     }
                     LabeledContent("资料库", value: "\(library.lists.count) 个歌单 · \(library.songs.count) 首")
+                    #if os(macOS)
+                    Toggle("启动时自动检查 GitHub 更新", isOn: $automaticUpdates)
+                    Button("检查更新") { Task { await library.checkForUpdates(automatic: false) } }
+                        .disabled(library.checkingUpdates)
+                    if let tag = library.newRelease {
+                        Link("前往 GitHub 下载 \(tag)", destination: library.releasePage)
+                    } else if !library.updateMessage.isEmpty { Text(library.updateMessage).font(.callout) }
+                    #endif
                     NavigationLink { guide } label: { Label("使用指南与播放限制", systemImage: "book") }
                 }
             }.formStyle(.grouped).navigationTitle("设置与关于")
@@ -86,7 +128,7 @@ struct MuseSettings: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
                 #endif
         }
-        .confirmationDialog("清空最近播放？", isPresented: $clearHistory, titleVisibility: .visible) {
+        .confirmationDialog("清空最近播放和播放统计？", isPresented: $clearHistory, titleVisibility: .visible) {
             Button("清空记录", role: .destructive) { library.clearRecent() }
         } message: { Text("不会删除音乐、歌单或续播队列。") }
         .alert("设置未保存", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
