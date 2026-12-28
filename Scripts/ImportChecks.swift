@@ -101,6 +101,31 @@ struct ImportChecks {
         try check(reloaded.remove(playlistID: group.id, trackID: rows[2].id) && reloaded.video == nil && reloaded.videoRows.isEmpty && !reloaded.recentTrackIDs.contains(rows[2].id), "移除当前视频同时关闭面板并清理历史")
         reloaded.clearRecent()
         try check(MusicLibrary(folder: root).recentSongs.isEmpty && reloaded.songs.count == 32, "清空历史不删除歌曲")
+        let batch = MusicLibrary(folder: root.appending(path: "batch"))
+        let local = Track(title: "同名", artist: "另一位歌手", source: .missingAudio)
+        var albumTrack = local
+        albumTrack.album = "Evening"
+        let shared = Playlist(name: "共享", tracks: [])
+        let ids = [rows[0].id, rows[1].id]
+        try check(batch.add(group) && batch.add(Playlist(name: "另一张", tracks: [albumTrack])) &&
+                  batch.add(shared) && batch.link(ids, to: shared.id), "准备跨歌单批量操作")
+        try check(batch.albums.count == 2 && batch.artists.count == 2 && batch.search("evening muse").collections.count == 1,
+                  "同名专辑按歌手区分，搜索可定位歌手与专辑")
+        try check(batch.arranged(batch.songs, order: .title, source: .video).map(\.id) == rows.map(\.id) &&
+                  batch.arranged(batch.songs, order: .original, source: .local) == [albumTrack], "自然排序、来源筛选与原歌单顺序独立")
+        try batch.setLyrics(Lyrics.parse(Data("[00:00]临时歌词".utf8)), for: ids[0])
+        try check(batch.search("歌词 qumu1 Muse").tracks.map(\.id) == [ids[0]], "多个关键词可跨歌词、拼音与歌手检索")
+        try batch.setLyrics(nil, for: ids[0])
+        try check(batch.search("歌词 qumu1 Muse").tracks.isEmpty, "删除歌词后搜索缓存正确刷新")
+        try batch.editTracks(Set(ids), change: .favorite(true))
+        try batch.editTracks(Set(ids), change: .metadata(artist: "合唱", album: "现场"))
+        let edited = MusicLibrary(folder: root.appending(path: "batch"))
+        try check(edited.displayLists[0].tracks.count == 2 && edited.displayLists[0].tracks.allSatisfy {
+            $0.liked && $0.artist == "合唱" && $0.album == "现场"
+        } && edited.search("合唱 现场").tracks.count == 2, "批量收藏和修改信息同步到共享歌单、分组与搜索")
+        try edited.editTracks(Set(ids), change: .remove)
+        try check(edited.displayLists[0].tracks.isEmpty && edited.songs.count == 31 && edited.likedSongs.isEmpty &&
+                  edited.recentlyAdded.allSatisfy { !ids.contains($0.id) }, "批量删除清理所有引用与最近添加记录")
         try Data("broken".utf8).write(to: root.appending(path: "recent-v1.json"))
         let repaired = MusicLibrary(folder: root)
         try check(repaired.recentSongs.isEmpty && repaired.songs.count == 32 && repaired.add(legacy), "历史损坏不影响主资料库读写")

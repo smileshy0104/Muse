@@ -6,7 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
-const { scanAudio } = require('../Windows/audio-import.cjs');
+const { scanAudio, verifyLocalAudio, verifyScan } = require('../Windows/audio-import.cjs');
 
 const library = { crypto: webcrypto, URL };
 vm.runInNewContext(fs.readFileSync(require.resolve('../Windows/library.js'), 'utf8'), library);
@@ -29,6 +29,86 @@ function fixture() {
   const key = entries.keys().next().value;
   return { open, store, entries, messages, key, storage };
 }
+
+test('共享歌曲与自有歌曲交错时保留顺序，兼容旧文件并拒绝错误顺序', () => {
+  const tracks = ['甲', '乙', '丙'].map((title, id) => ({ title, id, kind: '本地', archiveID: webcrypto.randomUUID() }));
+  const mixes = [[0, 1], [1, 2, 0]].map((ids, i) => ({ ids, name: '列表' + i, archiveID: webcrypto.randomUUID() }));
+  const backup = library.exportLibrary({ ...state, tracks, mixes });
+  const empty = { ...state, mixes: [] };
+  const list = backup.playlists[1];
+  list.trackOrder = list.trackOrder.map(id => id.toUpperCase());
+  const first = mergeArchive(empty, backup, () => false).next;
+  assert.deepEqual([...first.mixes[1].ids], [1, 2, 0]);
+  assert.deepEqual(mergeArchive(first, backup, () => false).next.mixes, first.mixes);
+  backup.playlists.reverse();
+  const reversed = mergeArchive(empty, backup, () => false).next;
+  assert.equal(reversed.mixes[0].ids.map(id => reversed.tracks[id].title).join(''), '乙丙甲');
+  list.trackOrder[0] = list.trackOrder[1];
+  assert.throws(() => mergeArchive(first, backup, () => false), /顺序/);
+  list.trackOrder.pop();
+  assert.throws(() => mergeArchive(first, backup, () => false), /顺序/);
+  assert.deepEqual([...first.mixes[1].ids], [1, 2, 0]);
+  delete list.trackOrder;
+  backup.playlists.reverse();
+  assert.deepEqual([...mergeArchive(empty, backup, () => false).next.mixes[1].ids], [2, 1, 0]);
+  delete list.tracks[0].id;
+  assert.deepEqual([...mergeArchive(empty, backup, () => false).next.mixes[1].ids], [2, 1, 0]);
+});
+
+test('连续导出未归类歌曲保持同一个歌单，保留同名自建歌单和新增歌曲', () => {
+  const track = { id: 0, kind: '本地', title: '甲', archiveID: webcrypto.randomUUID() };
+  const custom = { ids: [], name: '未归类歌曲', archiveID: webcrypto.randomUUID() };
+  const source = { ...state, tracks: [track], mixes: [custom] };
+  const first = mergeArchive({ ...state, mixes: [] }, library.exportLibrary(source), () => false).next;
+  const second = mergeArchive(first, library.exportLibrary(source), () => false).next;
+  assert.equal(second.mixes.length, 2);
+  second.tracks.push({ ...track, id: 1, title: '乙', archiveID: webcrypto.randomUUID() });
+  const again = library.exportLibrary(second);
+  assert.equal(again.playlists.length, 2);
+  assert.equal(again.playlists[1].tracks.length, 2);
+  assert.equal(mergeArchive(first, again, () => false).added, 1);
+});
+
+test('新版备份给未关联的旧曲目补全指纹，重命名后可找回', () => {
+  const track = { id: 0, kind: '本地', title: '旧名', archiveID: webcrypto.randomUUID() };
+  const source = { ...state, tracks: [track], mixes: [{ ids: [0], name: '歌单', archiveID: webcrypto.randomUUID() }] };
+  const old = mergeArchive(state, library.exportLibrary(source), () => false).next;
+  track.digest = 'a'.repeat(64);
+  const backup = library.exportLibrary(source);
+  const { next, fingerprints, added } = mergeArchive(old, backup, () => false);
+  assert.equal(fingerprints, 1);
+  assert.equal(added, 0);
+  assert.equal(old.tracks[0].digest, undefined);
+  const file = { url: 'file:///E:/new.wav', title: '新名', digest: track.digest };
+  assert.equal(library.planAudioImport(next.tracks, [file]).replacements.length, 1);
+  assert.equal(mergeArchive(next, backup, () => false).fingerprints, 0);
+  old.tracks[0].url = file.url;
+  assert.equal(mergeArchive(old, backup, () => false).fingerprints, 0);
+});
+
+test('恢复另一设备的同一音频时复用本机文件，保留共享歌曲和空专辑', () => {
+  const id = () => webcrypto.randomUUID();
+  const local = { id: 0, kind: '本地', title: '本机', artist: 'Muse', archiveID: id(), digest: 'c'.repeat(64), url: 'file:///D:/local.wav' };
+  const lyrics = { lines: [{ milliseconds: 0, text: '测试' }] };
+  const source = { ...state, favorites: [0], tracks: [{ ...local, archiveID: id(), title: '另一设备', lyrics }],
+    mixes: ['通勤', '夜晚'].map(name => ({ ids: [0], name, archiveID: id() })) };
+  const backup = library.exportLibrary(source);
+  const base = { ...state, tracks: [local], mixes: [] };
+  const result = mergeArchive(base, backup, () => true);
+  assert.equal(result.next.tracks[0].lyrics, lyrics);
+  assert.equal(result.next.favorites[0], 0);
+  assert.equal(base.favorites.length, 0);
+  assert.equal(base.tracks[0].lyrics, undefined);
+  assert.equal(result.added + result.missing, 0);
+  assert.equal(result.next.tracks[0].url, local.url);
+  assert.equal(result.next.tracks[0].title, '本机');
+  assert.ok(result.next.mixes.every(list => list.ids.length === 1 && list.ids[0] === 0));
+  assert.equal(mergeArchive(result.next, backup, () => false).linked, 0);
+  const restored = mergeArchive({ ...state, mixes: [] }, backup, () => false).next;
+  assert.equal(library.exportLibrary(restored).playlists[0].tracks[0].album, null);
+  const ambiguous = { ...base, tracks: [local, { ...local, id: 1, archiveID: id() }] };
+  assert.equal(mergeArchive(ambiguous, backup, () => false).missing, 1);
+});
 
 test('保存失败时资料库和内存都保留原状态', () => {
   const { storage, store, open, messages, key } = fixture();
@@ -113,6 +193,47 @@ test('同时移动和替换原路径时优先按内容关联，支持互换路�
   assert.equal(conflict.ambiguous, 1);
   assert.equal(conflict.duplicates, 0);
   assert.equal(conflict.replacements.length, 0);
+});
+
+test('同一路径可复用给唯一待关联记录，多个候选需要人工确认', () => {
+  const file = { id: 0, title: '原曲', kind: '本地', url: 'file:///D:/a.wav', digest: 'd'.repeat(64) };
+  const pending = { ...file, id: 1, url: '' };
+  const plan = library.planAudioImport([file, pending], [file]);
+  assert.equal(plan.replacements[0].original, pending);
+  assert.equal(plan.replacements[0].shared, true);
+  assert.equal(plan.duplicates, 0);
+  const shared = library.planAudioImport([file, { ...pending, url: file.url }], [file]);
+  assert.equal(shared.duplicates, 1);
+  assert.equal(shared.ambiguous, 0);
+  const conflict = library.planAudioImport([file, pending, { ...pending, id: 2 }], [file]);
+  assert.equal(conflict.replacements.length, 0);
+  assert.equal(conflict.ambiguous, 1);
+});
+
+test('备份合并只采用已核验的本机文件并补全旧库指纹', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'muse-verify-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filename = path.join(root, 'clip.wav');
+  fs.writeFileSync(filename, 'original');
+  const { files: [file] } = await scanAudio([filename], new AbortController().signal, () => {});
+  const item = { source: { missingAudio: {} }, audioDigest: file.digest };
+  const input = { ...archive, playlists: [{ name: '恢复', tracks: [item] }] };
+  const base = { ...state, tracks: [{ id: 0, kind: '本地', url: file.url }] };
+  const verified = await verifyLocalAudio(base.tracks, input);
+  const merged = mergeArchive(base, input, () => false, verified);
+  assert.equal(merged.next.tracks[0].digest, file.digest);
+  assert.equal(merged.linked, 1);
+  assert.equal(merged.fingerprints, 1);
+  assert.equal(base.tracks[0].digest, undefined);
+  const scanned = new Map([[file.url, filename]]);
+  assert.equal(await verifyScan(scanned, [file]), true);
+  assert.equal(await verifyScan(scanned, [{ ...file, url: 'file:///other.wav' }]), false);
+  fs.writeFileSync(filename, 'modified');
+  assert.equal(await verifyScan(scanned, [file]), false);
+  const changed = await verifyLocalAudio(merged.next.tracks, input);
+  assert.equal(mergeArchive(merged.next, input, () => false, changed).missing, 1);
+  fs.unlinkSync(filename);
+  assert.equal((await verifyLocalAudio(merged.next.tracks, input)).size, 0);
 });
 
 test('Apple 大写 UUID 往返合并保留共享关系、曲目数和原有指纹', () => {

@@ -41,7 +41,7 @@ ipcMain.on('muse:library', (event, operation, name, value) => {
   try { event.returnValue = { value: accessLibrary(operation, name, value) }; }
   catch { event.returnValue = null; }
 });
-const { extensions, scanAudio } = require('./audio-import.cjs');
+const { extensions, scanAudio, verifyLocalAudio, verifyScan } = require('./audio-import.cjs');
 let audioScan;
 let failedPaths = [];
 let lastScan = new Map();
@@ -71,11 +71,16 @@ ipcMain.handle('muse:scan-audio', async (event, source, dropped) => {
     });
     if (controller.signal.aborted) return null;
     failedPaths = result.failures;
-    lastScan = new Map(result.files.map(file => [file.url, fileURLToPath(file.url)]));
+    if (source !== 'retry') lastScan = new Map();
+    for (const file of result.files) lastScan.set(file.url, fileURLToPath(file.url));
     return { files: result.files, failures: failedPaths.map(filename => path.basename(filename)) };
   } finally {
     audioScan = null;
   }
+});
+ipcMain.handle('muse:verify-scan', async (event, selected) => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame || audioScan) return false;
+  return verifyScan(lastScan, selected);
 });
 ipcMain.on('muse:cancel-scan', event => {
   if (event.senderFrame === mainWindow?.webContents.mainFrame) audioScan?.abort();
@@ -223,13 +228,18 @@ ipcMain.handle("muse:export-backup", async (_event, payload) => {
   if (result.canceled || !result.filePath) return false;
   try { await fs.promises.writeFile(result.filePath, JSON.stringify(payload, null, 2), "utf8"); return true; } catch { return false; }
 });
-ipcMain.handle("muse:import-backup", async () => {
+ipcMain.handle("muse:import-backup", async event => {
+  if (event.senderFrame !== mainWindow?.webContents.mainFrame) return null;
   const result = await dialog.showOpenDialog(mainWindow, { title: "导入 Muse 资料库备份", properties: ["openFile"], filters: [{ name: "Muse 备份", extensions: ["json"] }] });
   if (result.canceled || !result.filePaths[0]) return null;
   if ((await fs.promises.stat(result.filePaths[0])).size > 128 * 1024 * 1024) throw Error('Backup too large');
   const archive = JSON.parse(await fs.promises.readFile(result.filePaths[0], 'utf8'));
-  if (!archive) throw Error('Invalid backup');
-  return archive;
+  if (archive?.format !== 'Muse' || archive.version !== 1 || !Array.isArray(archive.playlists)) throw Error('Invalid backup');
+  let local;
+  try { local = JSON.parse(accessLibrary('read', 'library')); }
+  catch { /* Recovery can start from a damaged index. */ }
+  const verified = await verifyLocalAudio(Array.isArray(local?.tracks) ? local.tracks : [], archive);
+  return { archive, verified: Array.from(verified) };
 });
 if (!app.requestSingleInstanceLock()) app.quit();
 else app.whenReady().then(() => {

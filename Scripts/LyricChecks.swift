@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 @main struct LyricChecks {
     enum Failure: Error { case failed(String) }
@@ -68,6 +69,13 @@ import Foundation
         let a = Track(title: "甲", artist: "Muse", source: .file(UUID().uuidString + ".wav"))
         let b = Track(title: "乙", artist: "Muse", source: .file(UUID().uuidString + ".wav"))
         let video = try VideoImport.parse("BV1GJ411x7h7")[0]
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData![0].update(repeating: 0, count: 800)
+        for name in [a,b].compactMap(\.managedFilename) {
+            try AVAudioFile(forWriting: root.appending(path: name), settings: format.settings).write(from: buffer)
+        }
         let list = Playlist(name: "临时歌单", tracks: [a,b,video])
         try check(library.add(list) && MusicLibrary(folder: root).songs == list.tracks, "兼容无歌词的旧资料库")
         library.favorite(a)

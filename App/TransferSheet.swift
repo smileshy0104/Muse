@@ -23,8 +23,7 @@ struct TransferSheet: View {
     @MuseState private var exporting = false
     @MuseState private var busy = false
     @MuseState private var document: ArchiveDocument?
-    @MuseState private var archive: LibraryArchive?
-    @MuseState private var snapshot: [Playlist] = []
+    @MuseState private var previewData: LibraryArchive.Preview?
     @MuseState private var preferIncoming = false
     @MuseState private var localBackup: LibraryArchive.Backup?
     @MuseState private var failure: String?
@@ -36,13 +35,14 @@ struct TransferSheet: View {
         guard let playlistID else { return library.lists }
         guard var list = library.displayLists.first(where: { $0.id == playlistID }) else { return [] }
         list.linkedIDs = nil
+        list.trackOrder = nil
         return [list]
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let archive { preview(archive) }
+                if let previewData { preview(previewData).disabled(busy) }
                 else {
                     Section {
                         if let message { Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
@@ -81,15 +81,14 @@ struct TransferSheet: View {
                 if busy { ProgressView("正在处理…") }
                 if let failure { Text(failure).foregroundStyle(.red) }
             }
-            .formStyle(.grouped).navigationTitle(archive == nil ? "备份与迁移" : "预览合并")
+            .formStyle(.grouped).navigationTitle(previewData == nil ? "备份与迁移" : "预览合并")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(archive == nil ? "完成" : "返回") {
-                        if archive == nil { dismiss() }
+                    Button(previewData == nil ? "完成" : "返回") {
+                        if previewData == nil { dismiss() }
                         else {
-                            archive = nil
+                            previewData = nil
                             localBackup = nil
-                            snapshot = []
                             failure = nil
                         }
                     }.disabled(busy)
@@ -115,9 +114,8 @@ struct TransferSheet: View {
                 do {
                     let input = try await LibraryArchive.read(result.get())
                     localBackup = nil
-                    snapshot = library.lists
+                    previewData = try await library.prepareMerge(input)
                     preferIncoming = false
-                    archive = input
                 } catch CocoaError.userCancelled { }
                 catch { failure = error.localizedDescription }
             }
@@ -141,10 +139,9 @@ struct TransferSheet: View {
             defer { busy = false }
             do {
                 let input = try await library.previousLibrary(version)
-                snapshot = library.lists
+                previewData = try await library.prepareMerge(input)
                 preferIncoming = false
                 localBackup = version
-                archive = input
             } catch { failure = error.localizedDescription }
         }
     }
@@ -165,8 +162,9 @@ struct TransferSheet: View {
         }
     }
 
-    @ViewBuilder private func preview(_ input: LibraryArchive) -> some View {
-        let plan = input.plan(against: snapshot, preferIncoming: preferIncoming)
+    @ViewBuilder private func preview(_ preview: LibraryArchive.Preview) -> some View {
+        let input = preview.archive
+        let plan = preview.plan(preferIncoming: preferIncoming)
         Section {
             LabeledContent("新增", value: "\(plan.addedLists) 个歌单 · \(plan.addedSongs) 首")
             LabeledContent("相同曲目", value: "\(plan.unchanged) 首")
@@ -177,6 +175,8 @@ struct TransferSheet: View {
                 Text("默认保留本机信息。开启后，文件中的歌单名称、歌曲信息、收藏、封面和歌词会覆盖对应记录，包括取消收藏或清空歌词。不会替换音源。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if plan.updated > 0 { LabeledContent("更新歌曲或歌单信息", value: "\(plan.updated) 项") }
+            if plan.fingerprints > 0 { LabeledContent("补全音频指纹", value: "\(plan.fingerprints) 首") }
             if plan.addedLinks > 0 { LabeledContent("新增歌单关联", value: "\(plan.addedLinks) 项") }
             if library.readOnly {
                 Text("当前清单无法读取。恢复会保留损坏文件的副本，使用预览中的清单重新启用写入。")
@@ -189,7 +189,7 @@ struct TransferSheet: View {
                             else { try library.recoverLibrary(from: input) }
                             failure = nil
                             message = "已恢复资料库，原文件已单独保留。"
-                            archive = nil
+                            previewData = nil
                         } catch { failure = error.localizedDescription }
                     }
                 }.buttonStyle(.borderedProminent).disabled(busy)
@@ -204,14 +204,16 @@ struct TransferSheet: View {
     }
 
     private func applyMerge() {
-        guard let input = archive else { return }
-        let plan = input.plan(against: snapshot, preferIncoming: preferIncoming)
-        do {
-            try library.merge(input, previewedAgainst: snapshot, preferIncoming: preferIncoming)
-            message = "已新增 \(plan.addedSongs) 首，关联 \(plan.addedLinks) 首，更新 \(plan.updated) 项。\(plan.missing) 首待关联音频。"
-            archive = nil
-            snapshot = []
-            failure = nil
-        } catch { failure = error.localizedDescription }
+        guard let previewData else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let plan = try await library.merge(previewData, preferIncoming: preferIncoming, version: localBackup)
+                message = "已新增 \(plan.addedSongs) 首，关联 \(plan.addedLinks) 首，更新 \(plan.updated + plan.fingerprints) 项。\(plan.missing) 首待关联音频。"
+                self.previewData = nil
+                failure = nil
+            } catch { failure = error.localizedDescription }
+        }
     }
 }

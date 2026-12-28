@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 const { createHash } = require('node:crypto');
 
 const extensions = ['mp3', 'm4a', 'wav', 'flac', 'aac', 'ogg', 'aiff'];
@@ -70,4 +70,39 @@ async function scanAudio(roots, signal, progress) {
   return { files, failures };
 }
 
-module.exports = { extensions, scanAudio };
+// Only local library rows can supply paths. Portable archives supply digests only.
+async function verifyLocalAudio(tracks, archive) {
+  const wanted = new Set();
+  for (const list of archive.playlists) {
+    for (const item of list.tracks) {
+      if (/^[a-f0-9]{64}$/.test(item.audioDigest)) wanted.add(item.audioDigest);
+    }
+  }
+  const verified = new Map();
+  if (!wanted.size) return verified;
+  for (const track of tracks) {
+    if (track.kind !== '本地' || !track.url || (track.digest && !wanted.has(track.digest))) continue;
+    try {
+      const url = new URL(track.url);
+      if (url.protocol !== 'file:' || url.host) continue;
+      const filename = fileURLToPath(url);
+      if (!extensions.includes(path.extname(filename).slice(1).toLowerCase())) continue;
+      const digest = await fingerprint(filename);
+      if (wanted.has(digest)) verified.set(track.url, digest);
+    } catch { /* Missing files remain ineligible for automatic links. */ }
+  }
+  return verified;
+}
+
+async function verifyScan(scanned, selected) {
+  if (!Array.isArray(selected) || !selected.length || selected.length > scanned.size) return false;
+  try {
+    for (const { url, digest } of selected) {
+      const filename = scanned.get(url);
+      if (!filename || await fingerprint(filename) !== digest) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+module.exports = { extensions, scanAudio, verifyLocalAudio, verifyScan };

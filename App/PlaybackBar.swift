@@ -205,13 +205,16 @@ struct QueueView: View {
                                     .help("从队列移除").accessibilityLabel("从队列移除")
                             }
                         }.buttonStyle(.borderless)
-                    }
+                    }.onMove(perform: library.moveQueue)
                 } header: {
                     Text("\(library.queue.shuffled ? "随机 · " : "")\(library.queue.repeatMode.rawValue) · \(library.queue.tracks.count) 首歌曲")
                 } footer: { Text("队列调整不会改变歌单或删除文件。") }
             }
             .navigationTitle("播放队列")
             .toolbar {
+                #if os(iOS)
+                ToolbarItem(placement: .primaryAction) { EditButton() }
+                #endif
                 ToolbarItem(placement: .cancellationAction) {
                     Button("只留当前歌曲", action: library.clearOthers).disabled(library.queue.tracks.count <= 1)
                 }

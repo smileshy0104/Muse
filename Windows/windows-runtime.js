@@ -473,17 +473,23 @@
     audio.load();
   }
 
-  function relinkFiles() {
-    const next = snapshot();
-    next.tracks = tracks.slice();
+  async function relinkFiles() {
+    const preview = plan;
     const selected = all('input[data-relink]:checked');
     if (!selected.length) return toast('请勾选需要更新的音频。');
     let resetCurrent = false;
     const updates = selected.map(row => plan.replacements[Number(row.dataset.relink)]);
+    const files = updates.map(({ file }) => ({ url: file.url, digest: file.digest }));
+    const valid = await window.museWindows.verifyScan(files).catch(() => false);
+    if (plan !== preview) return;
+    if (!valid) return toast('音频已变化或无法读取，请重新扫描。');
+    const next = snapshot();
+    next.tracks = tracks.slice();
     const moving = new Set(updates.map(update => update.original));
     const occupied = new Set(tracks.filter(t => t.kind === '本地' && t.url && !moving.has(t)).map(t => audioPath(t.url)));
-    for (const { original, file } of updates) {
-      if (occupied.has(audioPath(file.url))) return toast('目标路径仍被占用，请同时勾选互换路径的歌曲。');
+    for (const { original, file, shared } of updates) {
+      const reuse = shared && !original.url && original.digest === file.digest;
+      if (!reuse && occupied.has(audioPath(file.url))) return toast('目标路径仍被占用，请同时勾选互换路径的歌曲。');
       if (tracks[original.id] !== original) return toast('歌曲已更改，请重新扫描。');
       if (original.id === current) resetCurrent = true;
       next.tracks[original.id] = { ...original, url: file.url, digest: file.digest, d: file.d || original.d };
@@ -694,16 +700,19 @@
 
   async function importArchive() {
     try {
-      const archive = await window.museWindows.importBackup();
-      if (!archive) return;
+      const result = await window.museWindows.importBackup();
+      if (!result) return;
+      const { archive, verified } = result;
       const base = store.locked ? emptyLibrary() : snapshot();
-      const { next, added, duplicates, missing, linked } = mergeArchive(base, archive, validLyrics);
-      const summary = '新增 ' + added + ' 首，重复 ' + duplicates + ' 首，待关联音频 ' + missing + ' 首。';
+      const { next, added, duplicates, missing, linked, fingerprints, enriched } = mergeArchive(base, archive, validLyrics, new Map(verified));
+      const summary = '新增 ' + added + ' 首，重复 ' + duplicates + ' 首，待关联音频 ' + missing + ' 首。' +
+        (fingerprints ? '已补全 ' + fingerprints + ' 首歌曲的音频指纹。' : '') +
+        (enriched ? '已合并 ' + enriched + ' 首歌曲的信息。' : '');
       if (store.locked) {
         if (confirm(summary + '保留损坏的清单并从此备份恢复？')) recoverLibrary(next);
         return;
       }
-      if (added || linked || next.mixes.length > mixes.length) {
+      if (added || linked || fingerprints || enriched || next.mixes.length > mixes.length) {
         if (!persist(next)) return;
         applyState(next);
         render();

@@ -227,6 +227,108 @@ private struct PlaylistSelection: View {
     }
 }
 
+private struct BatchRows: Identifiable {
+    let id = UUID()
+    let songs: [Track]
+}
+
+@MainActor
+private struct BatchEditor: View {
+    @ObservedObject var library: MusicLibrary
+    let rows: [Track]
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var selection = Set<UUID>()
+    @MuseState private var deleting = false
+    @MuseState private var editing = false
+    @MuseState private var creating = false
+    @MuseState private var artist = ""
+    @MuseState private var album = ""
+    @MuseState private var name = ""
+    @MuseState private var failure: String?
+
+    private var ordered: [UUID] { rows.map(\.id).filter(selection.contains) }
+
+    private func apply(_ change: MusicLibrary.BatchEdit) {
+        do {
+            try library.editTracks(selection, change: change)
+            dismiss()
+        } catch { failure = error.localizedDescription }
+    }
+
+    private var actions: some View {
+        Menu("操作", systemImage: "ellipsis.circle") {
+            Button("加入喜欢", systemImage: "heart") { apply(.favorite(true)) }
+            Button("取消喜欢", systemImage: "heart.slash") { apply(.favorite(false)) }
+            Menu("添加到歌单", systemImage: "text.badge.plus") {
+                Button("新建歌单", systemImage: "plus") { creating = true }
+                ForEach(library.displayLists) { list in
+                    Button(list.name) {
+                        if library.link(ordered, to: list.id) { dismiss() }
+                        else { failure = library.problem ?? "请重新选择歌单。" }
+                    }
+                }
+            }
+            Button("编辑歌手和专辑", systemImage: "pencil") { editing = true }
+            Divider()
+            Button("从资料库删除", systemImage: "trash", role: .destructive) { deleting = true }
+        }.disabled(selection.isEmpty)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button(selection.count == rows.count ? "取消全选" : "全选当前结果") {
+                    selection = selection.count == rows.count ? [] : Set(rows.map(\.id))
+                }
+                if let failure { Text(failure).foregroundStyle(.red) }
+                ForEach(rows) { track in
+                    Button {
+                        if !selection.insert(track.id).inserted { selection.remove(track.id) }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: selection.contains(track.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(Color.muse)
+                            PlaylistArt(data: library.art(for: track), size: 36, seed: track.id)
+                            VStack(alignment: .leading) {
+                                Text(track.title).lineLimit(1)
+                                Text(track.artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+            .navigationTitle("已选 \(selection.count) 首")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { actions }
+            }
+        }
+        .alert("编辑 \(selection.count) 首歌曲", isPresented: $editing) {
+            TextField("歌手", text: $artist)
+            TextField("专辑", text: $album)
+            Button("保存") { apply(.metadata(artist: artist, album: album)) }
+                .disabled((artist + album).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("取消", role: .cancel) {}
+        } message: { Text("只更新填写的字段，所有引用这些歌曲的歌单都会同步更新。") }
+        .alert("新建歌单", isPresented: $creating) {
+            TextField("歌单名称", text: $name)
+            Button("创建") {
+                var list = Playlist(name: name.trimmingCharacters(in: .whitespacesAndNewlines), tracks: [])
+                list.linkedIDs = ordered
+                if library.add(list) { dismiss() } else { failure = library.problem }
+            }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("从资料库删除所选的 \(selection.count) 首歌曲？", isPresented: $deleting, titleVisibility: .visible) {
+            Button("删除歌曲", role: .destructive) { apply(.remove) }
+        } message: { Text("将移除所有歌单中的引用并清理专用音频副本。原始文件会保留。") }
+        #if os(macOS)
+        .frame(width: 510, height: 560)
+        #endif
+    }
+}
+
 @MainActor
 private struct AudioAssociationPreview: View {
     let plan: AudioImport.AssociationPlan
@@ -274,6 +376,144 @@ private struct AudioAssociationPreview: View {
 }
 
 @MainActor
+private struct AudioHealthView: View {
+    @ObservedObject var library: MusicLibrary
+    let report: AudioImport.Health
+    let repair: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @MuseState private var selection = Set<URL>()
+    @MuseState private var cleaning = false
+    @MuseState private var merge: Merge?
+    @MuseState private var merged = Set<UUID>()
+    @MuseState private var busy = false
+    @MuseState private var failure: String?
+    @MuseState private var cleaned = Set<URL>()
+
+    private struct Merge {
+        let group: [Track]
+        let keeper: Track
+    }
+
+    private func issueSection(_ title: String, tracks: [Track]) -> some View {
+        Section("\(title) · \(tracks.count)") {
+            ForEach(tracks) { track in
+                LabeledContent(track.title, value: track.artist)
+            }
+        }
+    }
+
+    private func duplicateSection(_ group: [Track]) -> some View {
+        Section {
+            ForEach(group) { track in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(track.title).font(.headline)
+                        if track.needsAudio { Text("待关联音频").font(.caption).foregroundStyle(.secondary) }
+                        Text([track.artist, track.album, library.displayLists.filter { list in
+                            list.tracks.contains { $0.id == track.id }
+                        }.map(\.name).joined(separator: "、")].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if track.liked { Image(systemName: "heart.fill").foregroundStyle(.pink) }
+                    Button("保留这首") { merge = Merge(group: group, keeper: track) }.buttonStyle(.bordered)
+                }
+            }
+        } header: { Text("内容相同 · \(group.count) 首") }
+    }
+
+    private var selected: [AudioImport.UnusedCopy] { report.unused.filter { selection.contains($0.url) } }
+    private var unusedSection: some View {
+        Section {
+            ForEach(report.unused.filter { !cleaned.contains($0.url) }) { copy in
+                Toggle(isOn: Binding(get: { selection.contains(copy.url) }, set: { enabled in
+                    if enabled { selection.insert(copy.url) } else { selection.remove(copy.url) }
+                })) {
+                    VStack(alignment: .leading) {
+                        Text(copy.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(copy.fingerprint.stamp.size), countStyle: .file))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            let bytes = selected.reduce(Int64(0)) { $0 + Int64($1.fingerprint.stamp.size) }
+            Button("清理所选副本 · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))", role: .destructive) {
+                cleaning = true
+            }.disabled(selection.isEmpty)
+        } header: { Text("未使用的音频副本") } footer: {
+            Text("包含修复时隔离的旧副本。请确认所选文件可以永久删除。")
+        }
+    }
+
+    var body: some View {
+        let missing = report.missingTracks.filter { !merged.contains($0.id) }
+        let pending = missing.count + report.unreadableTracks.count + report.changedTracks.count
+        let groups = report.groups.filter { !merged.contains($0[0].id) }
+        NavigationStack {
+            Form {
+                if report.reused > 0 {
+                    Text("\(report.reused) 首音频未变化，已复用上次检查结果。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if pending == 0 && groups.isEmpty && cleaned.count == report.unused.count {
+                    Label("没有待处理的音频问题", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                }
+                if pending > 0 {
+                    Button("前往待关联音频 · \(pending) 首", systemImage: "link") { dismiss(); repair() }
+                    if !missing.isEmpty { issueSection("缺少文件", tracks: missing) }
+                    if !report.unreadableTracks.isEmpty { issueSection("无法读取", tracks: report.unreadableTracks) }
+                    if !report.changedTracks.isEmpty { issueSection("文件内容已变化", tracks: report.changedTracks) }
+                }
+                ForEach(groups.indices, id: \.self) { index in duplicateSection(groups[index]) }
+                if report.unused.count > cleaned.count { unusedSection }
+            }.formStyle(.grouped).disabled(busy)
+            .navigationTitle("资料库健康检查")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy { ProgressView().controlSize(.small) }
+                    else { Button("完成") { dismiss() } }
+                }
+            }
+        }
+        .interactiveDismissDisabled(busy)
+        .confirmationDialog("保留「\(merge?.keeper.title ?? "")」并合并这组歌曲？", isPresented: Binding(
+            get: { merge != nil }, set: { if !$0 { merge = nil } }), titleVisibility: .visible, presenting: merge) { choice in
+            Button("合并歌曲", role: .destructive) {
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        try await library.mergeDuplicates(choice.group, keeping: choice.keeper.id)
+                        merged.formUnion(choice.group.map(\.id))
+                    } catch { failure = error.localizedDescription }
+                }
+            }
+        } message: { _ in
+            Text("合并收藏、播放次数和歌单关联，优先保留所选歌曲的名称、封面和歌词。其他记录会从资料库移除。")
+        }
+        .confirmationDialog("永久删除所选的 \(selection.count) 份副本？", isPresented: $cleaning, titleVisibility: .visible) {
+            Button("删除所选副本", role: .destructive) {
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        try await library.cleanUnused(selected)
+                        cleaned.formUnion(selection)
+                        selection.removeAll()
+                    } catch { failure = error.localizedDescription }
+                }
+            }
+        }
+        .alert("请重新检查资料库", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好") { dismiss() }
+        } message: { Text(failure ?? "") }
+        #if os(macOS)
+        .frame(width: 520, height: 540)
+        #endif
+    }
+}
+
+@MainActor
 struct LibraryView: View {
     @ObservedObject var library: MusicLibrary
     let phoneLayout: Bool
@@ -294,6 +534,7 @@ struct LibraryView: View {
     @MuseState private var associationPlan: AudioImport.AssociationPlan?
     @MuseState private var audioTask: Task<Void, Never>?
     @MuseState private var importReport: ImportReport?
+    @MuseState private var healthReport: AudioImport.Health?
     @MuseState private var dragTarget = false
     private struct ImportReport: Identifiable {
         let id = UUID()
@@ -318,6 +559,9 @@ struct LibraryView: View {
     @MuseState private var removal: Removal?
     @MuseState private var creating = false
     @MuseState private var batchSelection: Playlist?
+    @MuseState private var batchRows: BatchRows?
+    @MuseState private var sortOrders: [SectionID: MusicLibrary.SongOrder] = [:]
+    @MuseState private var sources: [SectionID: MusicLibrary.SongSource] = [:]
     @MuseState private var initialSelection: [UUID] = []
 
     private func createList(_ ids: [UUID] = []) {
@@ -339,6 +583,13 @@ struct LibraryView: View {
     }
     private func title(_ section: SectionID) -> String {
         switch section {
+        case .artists: return "歌手"
+        case .albums: return "专辑"
+        case .collection(let key): return key.title
+        case .added: return "最近添加"
+        case .neverPlayed: return "未播放"
+        case .withoutCover: return "缺少封面"
+        case .videos: return "B 站音乐"
         case .library: return "资料库"
         case .search: return "搜索"
         case .frequent: return "最常播放"
@@ -355,6 +606,13 @@ struct LibraryView: View {
     }
     private func items(_ section: SectionID) -> [Track] {
         switch section {
+        case .home, .added: return library.recentlyAdded
+        case .collection(let key):
+            let groups = key.album == nil ? library.artists : library.albums
+            return groups.first { $0.id == key }?.tracks ?? []
+        case .neverPlayed: return library.songs.filter { library.playCounts[$0.id] == nil }
+        case .withoutCover: return library.songs.filter { library.art(for: $0) == nil }
+        case .videos: return library.songs.filter { $0.link != nil }
         case .frequent: return library.frequentSongs
         case .missing: return library.localSongs.filter(\.needsAudio)
         case .withoutLyrics: return library.songs.filter { $0.lyrics == nil }
@@ -416,7 +674,7 @@ struct LibraryView: View {
         }
     }
 
-    private func playlistHeader(_ list: Playlist, compact: Bool) -> some View {
+    private func playlistHeader(_ list: Playlist, rows: [Track], compact: Bool) -> some View {
         let layout = compact ? AnyLayout(VStackLayout(spacing: 16)) : AnyLayout(HStackLayout(spacing: 26))
         return layout {
             PlaylistArt(data: list.displayCover, size: compact ? 158 : 178, seed: list.id)
@@ -425,7 +683,7 @@ struct LibraryView: View {
                 Text(list.name).font(.system(size: compact ? 24 : 30, weight: .bold)).lineLimit(3)
                 Text("\(list.tracks.count) 首歌曲").foregroundStyle(.secondary)
                 HStack {
-                    playActions(list.tracks)
+                    playActions(rows)
                     Menu { playlistMenu(list) } label: { Image(systemName: "ellipsis.circle").font(.title2).frame(minWidth: 32, minHeight: 44) }
                         #if os(macOS)
                         .menuStyle(.borderlessButton)
@@ -481,16 +739,61 @@ struct LibraryView: View {
             grid(Array(library.displayLists.prefix(max(2, Int((width + 18) / 174)))), width: width)
         }
         if !songs.isEmpty {
-            heading("最近添加", .all)
+            heading("最近添加", .added)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: width > 740 ? 2 : 1), spacing: 0) {
                 ForEach(songs.prefix(8)) { trackRow($0, rows: songs) }
             }
         }
     }
 
-    @ViewBuilder private func content(width: CGFloat, section: SectionID, rows: [Track], matches: [Playlist], searching: Bool) -> some View {
-        if section == .library {
+    private func collectionGrid(_ groups: [MusicLibrary.SongCollection], width: CGFloat) -> some View {
+        let columns = max(2, Int((width + 18) / 174))
+        let size = max(1, (width + 18) / CGFloat(columns) - 18)
+        return LazyVGrid(columns: Array(repeating: GridItem(.fixed(size), spacing: 18), count: columns), spacing: 24) {
+            ForEach(groups) { group in
+                if let first = group.tracks.first {
+                    let subtitle = group.id.album == nil ? "\(group.tracks.count) 首歌曲" : "\(group.id.artist) · \(group.tracks.count) 首"
+                    let cover = group.tracks.lazy.compactMap { library.art(for: $0) }.first
+                    CoverCard(title: group.id.title, subtitle: subtitle, data: cover, id: first.id, size: size) {
+                        navigate(.collection(group.id))
+                    }
+                }
+            }
+        }
+    }
+
+    private func rowTools(_ rows: [Track], scope: SectionID) -> some View {
+        let source = sources[scope, default: .all]
+        let order = sortOrders[scope, default: .original]
+        return HStack {
+            Menu {
+                Picker("排序", selection: Binding(get: { order }, set: { sortOrders[scope] = $0 })) {
+                    ForEach(MusicLibrary.SongOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                if ![.local, .missing, .videos].contains(scope) {
+                    Picker("来源", selection: Binding(get: { source }, set: { sources[scope] = $0 })) {
+                        ForEach(MusicLibrary.SongSource.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                }
+            } label: {
+                Label(source == .all ? order.rawValue : "\(source.rawValue) · \(order.rawValue)", systemImage: "line.3.horizontal.decrease.circle")
+            }.fixedSize()
+            Spacer()
+            Button("多选", systemImage: "checkmark.circle") { batchRows = BatchRows(songs: rows) }
+                .disabled(rows.isEmpty || library.readOnly)
+        }.buttonStyle(.borderless)
+    }
+
+    @ViewBuilder private func content(width: CGFloat, section: SectionID, rows: [Track], results: MusicLibrary.SearchResults, searching: Bool) -> some View {
+        let scope: SectionID = searching ? .search : section
+        if !searching && section == .library {
             libraryShortcut(.all, icon: "music.note", count: library.songs.count)
+            libraryShortcut(.artists, icon: "music.mic", count: library.artists.count)
+            libraryShortcut(.albums, icon: "square.stack.fill", count: library.albums.count)
+            libraryShortcut(.added, icon: "clock.badge.plus", count: library.recentlyAdded.count)
+            libraryShortcut(.videos, icon: "play.rectangle", count: items(.videos).count)
+            libraryShortcut(.neverPlayed, icon: "play.circle", count: items(.neverPlayed).count)
+            libraryShortcut(.withoutCover, icon: "photo", count: items(.withoutCover).count)
             libraryShortcut(.frequent, icon: "chart.bar.fill", count: library.playCounts.count)
             libraryShortcut(.missing, icon: "link.badge.plus", count: library.localSongs.filter(\.needsAudio).count)
             libraryShortcut(.withoutLyrics, icon: "quote.bubble", count: library.songs.filter { $0.lyrics == nil }.count)
@@ -501,14 +804,20 @@ struct LibraryView: View {
             else { grid(library.displayLists, width: width) }
         } else if !searching && section == .home {
             home(width: width, songs: rows)
+        } else if !searching && (section == .artists || section == .albums) {
+            collectionGrid(section == .artists ? library.artists : library.albums, width: width)
         } else if !searching && section == .playlists {
             grid(library.displayLists, width: width)
         } else {
-            if searching && !matches.isEmpty {
-                Text("歌单").font(.title2.bold())
-                grid(matches, width: width)
+            if searching && !results.collections.isEmpty {
+                Text("歌手与专辑").font(.title2.bold())
+                collectionGrid(Array(results.collections.prefix(max(2, Int(width / 174)))), width: width)
             }
-            if !searching, let selected = playlist(section) { playlistHeader(selected, compact: width < 510) }
+            if searching && !results.playlists.isEmpty {
+                Text("歌单").font(.title2.bold())
+                grid(results.playlists, width: width)
+            }
+            if !searching, let selected = playlist(section) { playlistHeader(selected, rows: rows, compact: width < 510) }
             else if !rows.isEmpty {
                 HStack {
                     if !searching && section == .missing {
@@ -520,7 +829,10 @@ struct LibraryView: View {
                     } else { Text("\(rows.count) 首").foregroundStyle(.secondary) }
                 }
             }
-            if rows.isEmpty, !searching, case .list = section {
+            if !rows.isEmpty || sources[scope, default: .all] != .all { rowTools(rows, scope: scope) }
+            if rows.isEmpty && sources[scope, default: .all] != .all {
+                Button("当前来源没有歌曲，显示全部来源") { sources[scope] = .all }
+            } else if rows.isEmpty, !searching, case .list = section {
                 Button("从资料库选择歌曲", systemImage: "plus") { batchSelection = playlist(section) }
                     .frame(maxWidth: .infinity).padding(.vertical, 24)
             }
@@ -545,6 +857,17 @@ struct LibraryView: View {
         Menu("批量关联音频", systemImage: "link") {
             Button("选择文件夹", systemImage: "folder") { pickMusic(folder: true, associate: true) }
             Button("选择音频文件", systemImage: "music.note") { pickMusic(associate: true) }
+        }
+    }
+
+    private func checkAudio(full: Bool = false) {
+        importing = true
+        audioTask = Task {
+            defer { importing = false; audioTask = nil }
+            do {
+                healthReport = try await library.checkAudio(full: full)
+            } catch is CancellationError { }
+            catch { library.problem = error.localizedDescription }
         }
     }
 
@@ -583,7 +906,7 @@ struct LibraryView: View {
             let batch = await library.importBatch(urls, roots: roots, appendingTo: playlistID)
             if let id = batch.playlistID, id != playlistID { showImport(id) }
             guard !Task.isCancelled, library.problem == nil else { return }
-            if !batch.failures.isEmpty || batch.duplicates > 0 {
+            if !batch.failures.isEmpty || batch.duplicates > 0 || batch.repaired > 0 || batch.ambiguous > 0 {
                 importReport = ImportReport(batch: batch, roots: roots ?? urls, playlistID: batch.playlistID ?? playlistID)
             } else if batch.tracks.isEmpty {
                 library.problem = "没有找到可导入的音频文件。"
@@ -595,7 +918,11 @@ struct LibraryView: View {
         let batch = report.batch
         return VStack(alignment: .leading, spacing: 16) {
             Text("导入结果").font(.title2.bold())
-            Text("已导入 \(batch.tracks.count) 首 · 重复 \(batch.duplicates) 首 · 失败 \(batch.failures.count) 项")
+            Text("新增 \(batch.tracks.count) 首 · 修复 \(batch.repaired) 首 · 重复 \(batch.duplicates) 首 · 失败 \(batch.failures.count) 项")
+            if batch.ambiguous > 0 {
+                Text("已跳过 \(batch.ambiguous) 个与多首歌曲匹配的文件，请在「待关联音频」中逐首关联。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             if !batch.failures.isEmpty {
                 List(batch.failures.indices, id: \.self) { index in
                     let failure = batch.failures[index]
@@ -670,15 +997,22 @@ struct LibraryView: View {
             return rows.isEmpty && matches.isEmpty ? ("magnifyingglass", "没有匹配项", "试试其他歌名、歌手或歌单。") : nil
         }
         switch page {
+        case .artists where library.artists.isEmpty: return ("music.mic", "暂无歌手", "添加歌曲后可按歌手浏览。")
+        case .albums where library.albums.isEmpty: return ("square.stack", "暂无专辑", "可在歌曲列表中多选歌曲并填写专辑。")
+        case .collection where rows.isEmpty: return ("music.note", "此分组已更新", "返回后可查看最新的歌手和专辑。")
+        case .added where rows.isEmpty: return ("clock", "暂无新歌", "这里会显示最近添加的 100 首歌曲。")
+        case .neverPlayed where rows.isEmpty: return ("play.circle", "暂无未播放的歌曲", "按资料库中保存的播放次数统计。")
+        case .withoutCover where rows.isEmpty: return ("photo", "暂无缺少封面的歌曲", "歌曲封面和歌单封面均可用于显示。")
+        case .videos where rows.isEmpty: return ("play.rectangle", "暂无 B 站音乐", "通过加号添加 B 站链接。")
         case .frequent where rows.isEmpty: return ("chart.bar", "暂无播放统计", "开启播放记录后，听过的歌曲会按播放次数排列。")
-        case .missing where rows.isEmpty: return ("checkmark.circle", "暂无待关联曲目", "从备份恢复的本地曲目可以在这里关联音频。")
+        case .missing where rows.isEmpty: return ("checkmark.circle", "暂无待关联曲目", "从备份恢复或缺少文件的歌曲可以在这里关联音频。")
         case .withoutLyrics where rows.isEmpty: return ("quote.bubble", "暂无缺少歌词的曲目", "导入歌曲后可以通过加号批量匹配 LRC。")
         case .local where rows.isEmpty: return ("folder.badge.plus", "还没有本地音乐", "选择设备上已保存的 MP3、M4A 等音频文件，可一次选择多首。")
         case .liked where rows.isEmpty: return ("heart", "还没有喜欢的歌曲", "点歌曲旁的爱心，就能在这里找到它。")
         case .recent where rows.isEmpty: return ("clock", "暂无播放记录", library.historyEnabled ? "最近听过的歌曲会出现在这里。" : "最近播放记录已在设置中关闭。")
         case .all where rows.isEmpty: return ("music.note", "还没有歌曲", "用 B 站视频链接创建歌单，或从设备添加音频文件。")
         case .playlists where library.displayLists.isEmpty: return ("square.stack", "还没有歌单", "导入音乐后，新歌单会出现在这里。")
-        case .search: return ("magnifyingglass", "搜索资料库", "输入歌曲、歌手、专辑、歌单或拼音名称。")
+        case .search: return ("magnifyingglass", "搜索资料库", "输入歌曲、歌手、专辑、歌单、歌词或拼音名称。")
         default: return nil
         }
     }
@@ -687,11 +1021,13 @@ struct LibraryView: View {
         let query = !phoneLayout || destination == .search ? search.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let searching = !query.isEmpty
         let results = library.search(query)
-        let rows = searching ? results.tracks : items(destination)
+        let scope: SectionID = searching ? .search : destination
+        let available = searching ? results.tracks : items(destination)
+        let rows = library.arranged(available, order: sortOrders[scope, default: .original], source: sources[scope, default: .all])
         return GeometryReader { proxy in
             let margin: CGFloat = proxy.size.width > 620 ? 32 : 16
             ScrollView {
-                if let message = emptyMessage(destination, searching: searching, rows: rows, matches: results.playlists) {
+                if results.collections.isEmpty, let message = emptyMessage(destination, searching: searching, rows: available, matches: results.playlists) {
                     // Center in the visible detail column, not in a leading-aligned lazy row.
                     VStack(spacing: 10) {
                         Image(systemName: message.icon).font(.system(size: 32, weight: .medium))
@@ -708,7 +1044,7 @@ struct LibraryView: View {
                 } else {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         content(width: max(1, proxy.size.width - 2 * margin), section: destination,
-                                rows: rows, matches: results.playlists, searching: searching)
+                                rows: rows, results: results, searching: searching)
                     }.padding(.horizontal, margin).padding(.vertical, 16)
                 }
             }.scrollDismissesKeyboard(.interactively)
@@ -716,6 +1052,13 @@ struct LibraryView: View {
         }
         .navigationTitle(query.isEmpty ? title(destination) : "搜索资料库")
         .toolbar {
+            if !phoneLayout, !searching, case .collection(let key) = destination {
+                ToolbarItem(placement: .navigation) {
+                    Button(key.album == nil ? "歌手" : "专辑", systemImage: "chevron.left") {
+                        navigate(key.album == nil ? .artists : .albums)
+                    }
+                }
+            }
             ToolbarItem(placement: .primaryAction) { sleepMenu }
             ToolbarItem(placement: .primaryAction) {
                 if importing || library.importProgress != nil { ProgressView().controlSize(.small) }
@@ -729,6 +1072,10 @@ struct LibraryView: View {
                         Button("批量匹配 LRC 歌词", systemImage: "quote.bubble") { matchingLyrics = true }
                             .disabled(library.songs.isEmpty)
                         Divider()
+                        Menu("资料库健康检查", systemImage: "stethoscope") {
+                            Button("检查新增和变化的音频") { checkAudio() }
+                            Button("重新检查全部音频") { checkAudio(full: true) }
+                        }.disabled(library.readOnly)
                         Button("备份与迁移", systemImage: "arrow.left.arrow.right") { transfer = TransferRequest(playlistID: nil) }
                         #if os(macOS)
                         SettingsLink { Label("设置与关于", systemImage: "gearshape") }
@@ -745,7 +1092,7 @@ struct LibraryView: View {
         NavigationStack(path: $phone.path) {
             Group {
                 if phone.tab == .search {
-                    page(.search).searchable(text: $search, prompt: "歌曲、歌手、专辑、歌单或拼音")
+                    page(.search).searchable(text: $search, prompt: "歌曲、歌手、专辑、歌单、歌词或拼音")
                 } else { page(phone.tab.root) }
             }.navigationDestination(for: SectionID.self) { destination in page(destination) }
         }.id(phone.tab)
@@ -762,7 +1109,13 @@ struct LibraryView: View {
                 Label("首页", systemImage: "house").tag(SectionID.home)
                 Label("最近播放", systemImage: "clock").tag(SectionID.recent)
                 Section("资料库") {
+                    Label("歌手", systemImage: "music.mic").tag(SectionID.artists)
+                    Label("专辑", systemImage: "square.stack.fill").tag(SectionID.albums)
+                    Label("最近添加", systemImage: "clock.badge.plus").tag(SectionID.added)
                     Label("最常播放", systemImage: "chart.bar.fill").tag(SectionID.frequent)
+                    Label("未播放", systemImage: "play.circle").tag(SectionID.neverPlayed)
+                    Label("缺少封面", systemImage: "photo").tag(SectionID.withoutCover)
+                    Label("B 站音乐", systemImage: "play.rectangle").tag(SectionID.videos)
                     Label("待关联音频", systemImage: "link.badge.plus").tag(SectionID.missing)
                     Label("缺少本地歌词", systemImage: "quote.bubble").tag(SectionID.withoutLyrics)
                     Label("全部歌曲", systemImage: "music.note").tag(SectionID.all)
@@ -782,7 +1135,7 @@ struct LibraryView: View {
             }.listStyle(.sidebar).environment(\.defaultMinListRowHeight, 39)
                 .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 300)
         } detail: {
-            page(section ?? .home).searchable(text: $search, prompt: "搜索歌曲、歌手、专辑、歌单或拼音")
+            page(section ?? .home).searchable(text: $search, prompt: "搜索歌曲、歌手、专辑、歌单、歌词或拼音")
         }
     }
     #endif
@@ -900,6 +1253,9 @@ struct LibraryView: View {
         .sheet(item: $editing) { track in
             TrackEditor(track: track, library: library)
         }
+        .sheet(item: $batchRows) { batch in
+            BatchEditor(library: library, rows: batch.songs)
+        }
         .sheet(item: $batchSelection) { list in
             PlaylistSelection(library: library, playlist: list)
         }
@@ -948,6 +1304,9 @@ struct LibraryView: View {
             }
         }
         .sheet(item: $importReport) { resultsView($0) }
+        .sheet(item: $healthReport) { report in
+            AudioHealthView(library: library, report: report) { navigate(.missing) }
+        }
         .sheet(item: $associationPlan) { plan in
             AudioAssociationPreview(plan: plan) { selected in
                 associationPlan = nil

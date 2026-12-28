@@ -49,6 +49,13 @@ import AVFoundation
             return try VideoImport.address("https://www.bilibili.com/video/BV1uT4y1P7CX?p=2&t=15")
         }
         try check(expanded == fullURL, "已入库的短链接展开后仍在 Muse 内播放")
+        var attempts = 0
+        let retried = try await short.playerURL { _ in
+            attempts += 1
+            if attempts == 1 { throw URLError(.timedOut) }
+            return try VideoImport.address("https://www.bilibili.com/video/BV1uT4y1P7CX?p=2&t=15")
+        }
+        try check(attempts == 2 && retried == fullURL, "短链接超时只重试一次并保留起点")
         do {
             _ = try await short.playerURL { _ in throw MetadataError.badRedirect }
             throw Failure(description: "短链展开失败时不能返回原站地址")
@@ -114,6 +121,9 @@ import AVFoundation
         try check(queue.current == a && Set(queue.tracks.map(\.id)).count == 3 && queue.index == 0, "随机播放保留当前曲目且不重复")
         queue.toggleShuffle()
         try check(queue.tracks == [a,b,c], "关闭随机恢复歌单顺序")
+        queue.move(from: IndexSet([0, 2]), to: 3)
+        try check(queue.tracks == [b, a, c] && queue.current == a, "拖动多首歌曲保持当前曲目和相对顺序")
+        queue.move(from: IndexSet(integer: 1), to: 0)
         queue.playNext(c)
         try check(queue.tracks == [a,c,b], "下一首播放移动已有项目")
         queue.remove(a.id)
@@ -141,6 +151,16 @@ import AVFoundation
         preferences.set(true, forKey: "mixedPlayback")
         let mixed = MusicLibrary(folder: folder, preferences: preferences)
         mixed.setVolume(0.25)
+        mixed.openVideo(video, in: [video, b])
+        let firstVideo = MusicLibrary(folder: folder, preferences: preferences)
+        try check(firstVideo.queue.tracks == [video, b] && firstVideo.current == b && firstVideo.elapsed == 0 &&
+                  firstVideo.video == nil && !firstVideo.playing, "首次从 B 站开始播放也能恢复混合队列")
+        mixed.setVideoMode(.shuffle)
+        try check(MusicLibrary(folder: folder, preferences: preferences).queue.shuffled, "在线切换随机模式后立即保存")
+        mixed.setVideoMode(.ordered)
+        mixed.clearOthers()
+        try check(MusicLibrary(folder: folder, preferences: preferences).queue.tracks.isEmpty, "清空本地返回点后丢弃旧进度")
+        mixed.closeVideo()
         mixed.openVideo(video, in: list.tracks)
         mixed.setVideoMode(.shuffle)
         try check(mixed.video == video && mixed.videoRows.first == video && mixed.queue.shuffled,
@@ -166,7 +186,42 @@ import AVFoundation
         let restored = MusicLibrary(folder: folder, preferences: preferences)
         try check(restored.current == a && abs(restored.elapsed - 0.8) < 0.02,
                   "重启后保留混合队列返回位置")
+        mixed.openVideo(video, in: [video, b])
+        let changed = MusicLibrary(folder: folder, preferences: preferences)
+        try check(changed.current == b && changed.queue.tracks == [video, b] && changed.elapsed == 0,
+                  "切换混合歌单后从新歌单的本地曲目起点恢复")
+        mixed.closeVideo()
+        let testFolder = folder.appending(path: "health")
+        let health = MusicLibrary(folder: testFolder, preferences: preferences)
+        let stale = try audioFile(in: testFolder, seconds: 1)
+        var playable = try audioFile(in: testFolder, seconds: 2)
+        let testList = Playlist(name: "混合", tracks: [video, playable, stale])
+        try check(health.add(testList), "创建临时健康检查歌单")
+        health.openVideo(video, in: testList.tracks)
+        let activeSession = health.videoSession
+        health.moveVideoRows(from: IndexSet(integer: 2), to: 1)
+        let reordered = MusicLibrary(folder: testFolder, preferences: preferences)
+        try check(health.videoSession == activeSession && reordered.queue.tracks == [video, stale, playable], "混合队列拖动后保持会话并记住顺序")
+        try FileManager.default.removeItem(at: testFolder.appending(path: stale.title))
+        _ = try await health.checkAudio()
+        playable.audioDigest = try AudioImport.digest(testFolder.appending(path: playable.title))
+        try check(health.videoSession == activeSession && health.videoRows == [video, playable], "检查后立即从混合队列移除缺失歌曲")
+        health.closeVideo()
+        try check(health.current == playable && health.duration > 0 && !health.playing, "关闭在线面板回到有效本地歌曲")
         if CommandLine.arguments.contains("--no-output") { return }
+        var duplicate = Track(title: "保留版本", artist: "静音", source: playable.source)
+        try check(health.add(Playlist(name: "重复版本", tracks: [duplicate])), "添加相同内容的另一条记录")
+        health.play(duplicate, in: [duplicate, playable])
+        health.play(playable, in: [duplicate, playable])
+        health.pause()
+        health.seek(to: 0.7)
+        let report = try await health.checkAudio()
+        duplicate.audioDigest = playable.audioDigest
+        try await health.mergeDuplicates(report.groups[0], keeping: duplicate.id)
+        let savedMerge = MusicLibrary(folder: testFolder, preferences: preferences)
+        try check(savedMerge.queue.tracks == [duplicate] && abs(savedMerge.elapsed - 0.7) < 0.05 &&
+                  savedMerge.playCounts[duplicate.id] == 2 && savedMerge.recentTrackIDs == [duplicate.id],
+                  "合并正在收听的重复歌曲后保留队列、进度、播放次数和最近记录")
         mixed.play(a, in: list.tracks)
         mixed.seek(to: 1.4)
         try await waitFor { mixed.video == video }

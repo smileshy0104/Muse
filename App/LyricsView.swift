@@ -49,7 +49,7 @@ struct SongInfo: View {
                                 picking = true
                             }.disabled(loading)
                         } header: { Text("待关联音频") } footer: {
-                            Text("备份不含音频。选择对应歌曲的授权文件，Muse 会复制一份并保留原收藏、封面与歌词。")
+                            Text("选择这首歌的本地音频文件，Muse 会复制一份并保留原收藏、封面与歌词。")
                         }
                     }
                     lyricOptions(track)

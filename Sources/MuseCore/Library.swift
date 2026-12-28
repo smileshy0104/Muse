@@ -61,6 +61,17 @@ public struct Playlist: Identifiable, Codable, Equatable {
 
     // Other playlists reference the one stored record by ID.
     var linkedIDs: [UUID]?
+    // Earlier backups store owned rows first, followed by shared rows.
+    var trackOrder: [UUID]?
+    var orderedIDs: [UUID] { trackOrder ?? (tracks.map(\.id) + (linkedIDs ?? [])) }
+
+    mutating func applyOrder(_ preferred: [UUID]) {
+        let members = tracks.map(\.id) + (linkedIDs ?? [])
+        var remaining = Set(members)
+        var order = preferred.filter { remaining.remove($0) != nil }
+        order.append(contentsOf: members.filter { remaining.contains($0) })
+        trackOrder = order == members ? nil : order
+    }
 
     public init(name: String, tracks: [Track], cover: Data? = nil) {
         id = UUID()

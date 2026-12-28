@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("museWindows", {
   scanAudio: (source, retryURLs) => {
     if (['files', 'folder', 'retry', 'attach'].includes(source)) return ipcRenderer.invoke('muse:scan-audio', source, retryURLs);
   },
+  verifyScan: selected => ipcRenderer.invoke('muse:verify-scan', selected),
   cancelScan: () => ipcRenderer.send('muse:cancel-scan'),
   onProgress: callback => {
     ipcRenderer.on('muse:scan-progress', (_, data) => callback(data));

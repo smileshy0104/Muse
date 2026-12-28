@@ -54,6 +54,15 @@ import Combine
         library.syncNow()
         try await waitSync()
         try check(library.lists.count == 1 && library.songs.count == 7, "增量同步跳过改名的重复音乐并保留已导入副本")
+        let replaced = input.appending(path: "clip-2.wav")
+        let modified = try replaced.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        try clip(7)
+        try Data(contentsOf: input.appending(path: "clip-7.wav")).write(to: replaced, options: .atomic)
+        try FileManager.default.removeItem(at: input.appending(path: "clip-7.wav"))
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: replaced.path)
+        library.syncNow()
+        try await waitSync()
+        try check(library.songs.count == 8, "增量同步识别同大小、同修改时间的音频替换")
         try library.setSyncFolder(nil)
         try check(library.syncedFolderName == nil, "停止同步清理目录授权")
     }
@@ -93,7 +102,7 @@ import Combine
         library.rename(list, to: "已改名")
         let preview = try await library.previousLibrary()
         try check(preview.playlists == saved && library.lists[0].name == "已改名", "自动备份滚动一版且预览不修改主库")
-        try library.merge(preview, previewedAgainst: library.lists, preferIncoming: true)
+        try await library.merge(library.prepareMerge(preview), preferIncoming: true)
         try check(library.lists == saved, "可从上一版找回改名前的名称")
         let versions = try library.localBackups.map { try Data(contentsOf: folder.appending(path: $0.rawValue)) }
         let blocked = folder.appending(path: "blocked")
@@ -127,7 +136,7 @@ import Combine
         try check(damaged.add(local) && damaged.remove(playlistID: local.id), "恢复后允许继续修改")
         let missing = try await damaged.previousLibrary()
         try check(missing.playlists.first?.tracks.first?.needsAudio == true, "找回本地记录时缺失的音频标为待关联")
-        try damaged.merge(missing, previewedAgainst: damaged.lists, preferIncoming: false)
+        try await damaged.merge(damaged.prepareMerge(missing), preferIncoming: false)
         try check(damaged.track(id: absent.id)?.needsAudio == true, "合并备份不生成虚假音源")
         try Data("broken checkpoint".utf8).write(to: folder.appending(path: "playback-v1.json"))
         let clean = MusicLibrary(folder: folder)
@@ -177,6 +186,8 @@ import Combine
                   retry.playlistID == partial.playlistID && library.lists.count == 2 &&
                   library.lists.first?.tracks.map(\.title) == ["extra", "absent"], "重试成功后追加到原歌单，等长不同内容均可保留")
         let recovered = MusicLibrary(folder: folder)
+        try check(recovered.recentlyAdded.first?.id == retry.tracks.first?.id && recovered.songs[0].title == "extra",
+                  "最近添加独立于歌单顺序，追加导入后重启仍排在最前")
         let duplicate = await recovered.importBatch([single])
         try check(duplicate.duplicates == 1 && recovered.songs.count == 11, "重启后仍能识别已导入的音频")
         let cancelLibrary = MusicLibrary(folder: folder.appending(path: "cancel"))

@@ -129,13 +129,16 @@ struct LibraryArchive {
                 if case .file = track.source {
                     guard let name = track.managedFilename else { throw Failure.invalid }
                     let file = folder.appending(path: name)
-                    let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                    if values?.isRegularFile != true || values?.isSymbolicLink == true {
+                    try Task.checkCancellation()
+                    if let actual = try? AudioImport.fingerprint(file), track.audioDigest == nil || track.audioDigest == actual.digest {
+                        lists[i].tracks[j].audioDigest = actual.digest
+                    } else {
                         lists[i].tracks[j].source = .missingAudio
                     }
                 }
             }
         }
+        try Task.checkCancellation()
         return Self(lists)
     }
 
@@ -176,12 +179,16 @@ struct LibraryArchive {
         }
         var linkCount = 0
         for list in lists {
-            guard let links = list.linkedIDs else { continue }
+            let links = list.linkedIDs ?? []
             linkCount += links.count
             guard local || linkCount <= 100000 else { throw Failure.size }
             let unique = Set(links)
             guard unique.count == links.count, unique.isSubset(of: songIDs),
                   unique.isDisjoint(with: list.tracks.map(\.id)) else { throw Failure.invalid }
+            if let order = list.trackOrder {
+                guard order.count == list.tracks.count + links.count,
+                      Set(order) == unique.union(list.tracks.map(\.id)) else { throw Failure.invalid }
+            }
         }
     }
 
@@ -195,17 +202,58 @@ struct LibraryArchive {
         return (1...360).contains(w) && (1...360).contains(h)
     }
 
+    struct Preview {
+        let archive: LibraryArchive
+        let original: [Playlist]
+        let unavailable: Set<String>
+        let verified: [String: AudioImport.Fingerprint]
+
+        func plan(preferIncoming: Bool) -> Plan {
+            var local = original
+            var filled = 0
+            for i in local.indices {
+                for j in local[i].tracks.indices {
+                    let track = local[i].tracks[j]
+                    if track.audioDigest == nil, let name = track.managedFilename, let file = verified[name] {
+                        local[i].tracks[j].audioDigest = file.digest
+                        filled += 1
+                    }
+                }
+            }
+            var plan = archive.plan(against: local, preferIncoming: preferIncoming, unavailable: unavailable)
+            plan.fingerprints += filled
+            return plan
+        }
+    }
+
+    func preview(in folder: URL, against local: [Playlist], unavailable: Set<String>) async throws -> Preview {
+        let wanted = Set(playlists.flatMap { $0.tracks.compactMap(\.audioDigest) })
+        var unavailable = unavailable
+        var verified: [String: AudioImport.Fingerprint] = [:]
+        for track in local.flatMap(\.tracks) {
+            try Task.checkCancellation()
+            guard !wanted.isEmpty, let name = track.managedFilename, !unavailable.contains(name),
+                  track.audioDigest.map(wanted.contains) ?? true else { continue }
+            if let actual = verified[name] ?? (try? AudioImport.fingerprint(folder.appending(path: name))),
+               track.audioDigest == nil || track.audioDigest == actual.digest {
+                verified[name] = actual
+            } else { unavailable.insert(name) }
+        }
+        try Task.checkCancellation()
+        return Preview(archive: self, original: local, unavailable: unavailable, verified: verified)
+    }
+
     struct Plan {
         fileprivate(set) var lists: [Playlist]
         fileprivate(set) var addedLists = 0, addedSongs = 0, missing = 0
         fileprivate(set) var unchanged = 0, conflicts = 0, updated = 0, skipped = 0
-        fileprivate(set) var addedLinks = 0
-        var hasChanges: Bool { addedLists + addedSongs + updated + addedLinks > 0 }
+        fileprivate(set) var addedLinks = 0, fingerprints = 0
+        var hasChanges: Bool { addedLists + addedSongs + updated + addedLinks + fingerprints > 0 }
     }
 
     // Each track has one owning record. A matching ID may update metadata only,
     // never move a song, change a URL or replace a device's local audio.
-    func plan(against local: [Playlist], preferIncoming: Bool) -> Plan {
+    func plan(against local: [Playlist], preferIncoming: Bool, unavailable: Set<String> = []) -> Plan {
         var result = Plan(lists: local)
         var fresh: [Playlist] = []
         var positions: [UUID: Int] = [:]
@@ -214,6 +262,19 @@ struct LibraryArchive {
             positions[list.id] = i
             for track in list.tracks { owned[track.id] = track }
         }
+        // Only coalesce a portable row with a unique, playable copy. Existing IDs take priority.
+        var available: [String: [UUID]] = [:]
+        for track in owned.values {
+            if let name = track.managedFilename, !unavailable.contains(name), let digest = track.audioDigest {
+                available[digest, default: []].append(track.id)
+            }
+        }
+        let digestCounts = playlists.flatMap(\.tracks).compactMap(\.audioDigest).reduce(into: [String: Int]()) {
+            $0[$1, default: 0] += 1
+        }
+        var aliases: [UUID: UUID] = [:]
+        var matchedAudio: [UUID: Track] = [:]
+        var fingerprints: [UUID: String] = [:]
         for incoming in playlists {
             let index = positions[incoming.id]
             var target = index.map { local[$0] } ?? incoming
@@ -229,14 +290,22 @@ struct LibraryArchive {
             var byID: [UUID: Int] = [:]
             for (i, song) in target.tracks.enumerated() { byID[song.id] = i }
             var shared = Set(target.linkedIDs ?? [])
-            let localLinks = Set(target.tracks.compactMap(\.link) + shared.compactMap { owned[$0]?.link })
+            var localLinks: [URL: [UUID]] = [:]
+            for id in target.tracks.map(\.id) + shared {
+                if let url = owned[id]?.link { localLinks[url, default: []].append(id) }
+            }
             for var song in incoming.tracks {
+                if let digest = song.audioDigest, let original = owned[song.id], original.needsAudio, original.audioDigest == nil {
+                    fingerprints[song.id] = digest
+                }
                 if let i = byID[song.id] {
                     let original = target.tracks[i]
                     guard original.link == song.link else { result.skipped += 1; continue }
                     song.source = original.source
                     // Metadata edits must never change the identity of a managed file.
-                    if !original.needsAudio || song.audioDigest == nil { song.audioDigest = original.audioDigest }
+                    if !original.needsAudio || original.audioDigest == nil || song.audioDigest == nil {
+                        song.audioDigest = original.audioDigest
+                    }
                     if !includesArtwork { song.cover = original.cover }
                     if original == song { result.unchanged += 1; continue }
                     result.conflicts += 1
@@ -247,8 +316,21 @@ struct LibraryArchive {
                         target.linkedIDs?.append(song.id)
                         result.addedLinks += 1
                     } else { result.unchanged += 1 }
-                } else if owned[song.id] != nil || song.link.map(localLinks.contains) == true {
+                } else if owned[song.id] != nil {
                     result.skipped += 1
+                } else if let url = song.link, let matches = localLinks[url] {
+                    if matches.count == 1 { aliases[song.id] = matches[0] }
+                    result.skipped += 1
+                } else if song.needsAudio, let digest = song.audioDigest, digestCounts[digest] == 1,
+                          let matches = available[digest], matches.count == 1 {
+                    let id = matches[0]
+                    aliases[song.id] = id
+                    matchedAudio[id] = song
+                    if byID[id] == nil && shared.insert(id).inserted {
+                        if target.linkedIDs == nil { target.linkedIDs = [] }
+                        target.linkedIDs?.append(id)
+                        result.addedLinks += 1
+                    } else { result.unchanged += 1 }
                 } else {
                     target.tracks.append(song)
                     result.addedSongs += 1
@@ -269,12 +351,41 @@ struct LibraryArchive {
         })
         for i in result.lists.indices {
             let target = result.lists[i]
-            guard let links = incomingByID[target.id]?.linkedIDs else { continue }
-            let existing = Set(target.tracks.map(\.id) + (target.linkedIDs ?? []))
-            let additions = links.filter { compatible.contains($0) && !existing.contains($0) }
+            guard let incoming = incomingByID[target.id] else { continue }
+            var existing = Set(target.tracks.map(\.id) + (target.linkedIDs ?? []))
+            let additions = (incoming.linkedIDs ?? []).compactMap { ref -> UUID? in
+                let id = aliases[ref] ?? ref
+                guard (aliases[ref] != nil || compatible.contains(ref)), existing.insert(id).inserted else { return nil }
+                return id
+            }
             if !additions.isEmpty {
                 result.lists[i].linkedIDs = (target.linkedIDs ?? []) + additions
                 result.addedLinks += additions.count
+            }
+            let prior = positions[target.id].map { local[$0].orderedIDs } ?? []
+            result.lists[i].applyOrder(prior + incoming.orderedIDs.map { aliases[$0] ?? $0 })
+        }
+        // Shared records may belong to another list. Fill gaps without replacing local edits.
+        if !fingerprints.isEmpty || !matchedAudio.isEmpty {
+            for i in result.lists.indices {
+                for j in result.lists[i].tracks.indices {
+                    let id = result.lists[i].tracks[j].id
+                    if let incoming = matchedAudio[id] {
+                        var row = result.lists[i].tracks[j]
+                        row.liked = row.liked || incoming.liked
+                        row.lyrics = row.lyrics ?? incoming.lyrics
+                        row.album = row.album ?? incoming.album
+                        row.cover = row.cover ?? incoming.cover
+                        if row != result.lists[i].tracks[j] {
+                            result.lists[i].tracks[j] = row
+                            result.updated += 1
+                        }
+                    }
+                    if let digest = fingerprints[id] {
+                        result.lists[i].tracks[j].audioDigest = digest
+                        result.fingerprints += 1
+                    }
+                }
             }
         }
         return result

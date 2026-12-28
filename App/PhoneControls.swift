@@ -1,6 +1,8 @@
 import SwiftUI
 
 enum SectionID: Hashable {
+    case artists, albums, collection(MusicLibrary.CollectionKey)
+    case added, neverPlayed, withoutCover, videos
     case home, recent, frequent, missing, withoutLyrics, all, playlists, liked, local, list(UUID), library, search
 }
 

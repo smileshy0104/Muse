@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AVFoundation
 import CryptoKit
 import UniformTypeIdentifiers
@@ -13,6 +14,9 @@ struct AudioImport {
     struct Result {
         var tracks: [Track] = []
         var duplicates = 0
+        var reusable: [String: (URL, FileIdentity)] = [:]
+        var repaired = 0
+        var ambiguous = 0
         var failures: [Failure] = []
         var playlistID: UUID?
     }
@@ -89,6 +93,7 @@ struct AudioImport {
     struct Stamp: Codable, Equatable {
         let size: Int
         let modified: Date
+        let identity: FileIdentity?
     }
 
     struct Changes {
@@ -103,8 +108,8 @@ struct AudioImport {
         for file in files {
             if Task.isCancelled { break }
             do {
-                let info = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-                let stamp = Stamp(size: info.fileSize ?? 0, modified: info.contentModificationDate ?? .distantPast)
+                let info = try Self.stamp(file)
+                let stamp = Stamp(size: Int(info.size), modified: Date(timeIntervalSince1970: Double(info.modified)), identity: info)
                 changes.stamps[file.path] = stamp
                 if previous[file.path] != stamp { changes.files.append(file) }
             } catch { changes.failures.append(Failure(url: file, reason: error.localizedDescription)) }
@@ -121,7 +126,157 @@ struct AudioImport {
         }
     }
 
-    func run(_ urls: [URL], progress: @MainActor (Progress) -> Void,
+    struct Health: Identifiable {
+        let id = UUID()
+        var verified: [String: Fingerprint] = [:]
+        var reused = 0
+        var unreadable = Set<String>()
+        var changed = Set<String>()
+        var missingTracks: [Track] = []
+        var unreadableTracks: [Track] = []
+        var changedTracks: [Track] = []
+        var groups: [[Track]] = []
+        var unused: [UnusedCopy] = []
+        var missing: Int { missingTracks.count }
+        var duplicates: Int { groups.reduce(0) { $0 + $1.count - 1 } }
+    }
+
+    struct FileIdentity: Codable, Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: Int
+        let modifiedNanos: Int
+        let changed: Int
+        let changedNanos: Int
+    }
+
+    struct Fingerprint: Codable, Equatable {
+        let stamp: FileIdentity
+        let digest: String
+    }
+
+    struct UnusedCopy: Identifiable, Equatable {
+        let url: URL
+        let fingerprint: Fingerprint
+        var id: URL { url }
+    }
+
+    static func stamp(_ url: URL) throws -> FileIdentity {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw LibraryArchive.Failure.audio
+        }
+        return FileIdentity(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                            modified: info.st_mtimespec.tv_sec, modifiedNanos: info.st_mtimespec.tv_nsec,
+                            changed: info.st_ctimespec.tv_sec, changedNanos: info.st_ctimespec.tv_nsec)
+    }
+
+    static func fingerprint(_ url: URL, playable: Bool = true) throws -> Fingerprint {
+        let before = try stamp(url)
+        if playable { try validateAudio(url) }
+        let hash = try digest(url)
+        guard try stamp(url) == before else { throw LibraryArchive.Failure.stale }
+        return Fingerprint(stamp: before, digest: hash)
+    }
+
+    // Only consider app-generated filenames. Retain files referenced by any readable local backup.
+    func unusedCopies(excluding active: Set<String>, selecting: Set<URL>? = nil) async throws -> [UnusedCopy] {
+        let manager = FileManager.default
+        var protected = active
+        for version in LibraryArchive.Backup.allCases {
+            let url = destination.appending(path: version.rawValue)
+            guard manager.fileExists(atPath: url.path) else { continue }
+            guard let lists = try? LibraryArtwork(folder: destination).decode(Data(contentsOf: url)) else { return [] }
+            for list in lists { protected.formUnion(list.tracks.compactMap(\.managedFilename)) }
+        }
+        var result: [UnusedCopy] = []
+        for directory in [destination, destination.appending(path: "ReplacedAudio")] {
+            guard let properties = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  properties.isDirectory == true, properties.isSymbolicLink != true else { continue }
+            for url in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                try Task.checkCancellation()
+                let name = url.lastPathComponent
+                guard !protected.contains(name) || directory != destination,
+                      UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                      UTType(filenameExtension: url.pathExtension)?.conforms(to: .audio) == true,
+                      selecting?.contains(url) != false,
+                      let fingerprint = try? Self.fingerprint(url, playable: false) else { continue }
+                result.append(UnusedCopy(url: url, fingerprint: fingerprint))
+            }
+        }
+        return result.sorted { $0.url.path < $1.url.path }
+    }
+
+    var cacheURL: URL { destination.appending(path: "audio-fingerprints-v1.json") }
+
+    func inspect(_ tracks: [Track], full: Bool, progress: @MainActor (Progress) -> Void) async throws -> Health {
+        var result = Health()
+        var cache: [String: Fingerprint] = [:]
+        if !full, let data = try? Data(contentsOf: cacheURL) {
+            cache = (try? JSONDecoder().decode([String: Fingerprint].self, from: data)) ?? [:]
+        }
+        var groups: [String: [Track]] = [:]
+        let files = try Set(FileManager.default.contentsOfDirectory(atPath: destination.path))
+        for (index, track) in tracks.enumerated() {
+            try Task.checkCancellation()
+            await progress(Progress(completed: index, total: tracks.count, filename: track.title))
+            guard let name = track.managedFilename, files.contains(name) else {
+                var missing = track
+                missing.source = .missingAudio
+                result.missingTracks.append(missing)
+                continue
+            }
+            let file = destination.appending(path: name)
+            do {
+                let verified: Fingerprint
+                if let previous = result.verified[name] ?? cache[name], previous.digest == track.audioDigest,
+                   try Self.stamp(file) == previous.stamp {
+                    verified = previous
+                    result.reused += 1
+                } else {
+                    verified = try Self.fingerprint(file)
+                }
+                result.verified[name] = verified
+                let digest = verified.digest
+                if let expected = track.audioDigest, expected != digest {
+                    result.changed.insert(name)
+                    result.changedTracks.append(track)
+                } else {
+                    var resolved = track
+                    resolved.audioDigest = digest
+                    groups[digest, default: []].append(resolved)
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                result.unreadable.insert(name)
+                result.unreadableTracks.append(track)
+            }
+        }
+        for track in result.missingTracks {
+            if let digest = track.audioDigest, groups[digest] != nil { groups[digest]?.append(track) }
+        }
+        result.groups = groups.values.filter { $0.count > 1 }.sorted { $0[0].title < $1[0].title }
+        result.unused = try await unusedCopies(excluding: Set(tracks.compactMap(\.managedFilename)))
+        try Task.checkCancellation()
+        return result
+    }
+
+    func verifyDuplicates(_ tracks: [Track]) async throws -> Track.Source {
+        guard let digest = tracks.first?.audioDigest, tracks.allSatisfy({ $0.audioDigest == digest }),
+              let source = tracks.first(where: { $0.managedFilename != nil })?.source else {
+            throw LibraryArchive.Failure.stale
+        }
+        for name in Set(tracks.compactMap(\.managedFilename)) {
+            try Task.checkCancellation()
+            guard try Self.fingerprint(destination.appending(path: name)).digest == digest else {
+                throw LibraryArchive.Failure.stale
+            }
+        }
+        return source
+    }
+
+    func run(_ urls: [URL], pending: Set<String>, progress: @MainActor (Progress) -> Void,
              read: @escaping @Sendable (URL, String) async -> Track) async -> Result {
         let scopes = roots.filter { $0.startAccessingSecurityScopedResource() }
         defer { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
@@ -130,7 +285,8 @@ struct AudioImport {
         let files = scan(urls, failures: &result.failures)
         guard !files.isEmpty, !Task.isCancelled else { return result }
         var bySize: [Int: [URL]] = [:]
-        for url in existing {
+        let managed = Set(existing)
+        for url in managed {
             if Task.isCancelled { return result }
             if let size = try? fileSize(url) { bySize[size, default: []].append(url) }
         }
@@ -158,8 +314,11 @@ struct AudioImport {
                         if Task.isCancelled { break }
                         matches = buckets[size]?[try sample(source, size: size)] ?? []
                     }
-                    if matches.contains(where: { manager.contentsEqual(atPath: source.path, andPath: $0.path) }) {
-                        result.duplicates += 1
+                    if let match = matches.first(where: { manager.contentsEqual(atPath: source.path, andPath: $0.path) }) {
+                        if !pending.isEmpty, managed.contains(match), let verified = try? Self.fingerprint(match),
+                           pending.contains(verified.digest), result.reusable[verified.digest] == nil {
+                            result.reusable[verified.digest] = (match, verified.stamp)
+                        } else { result.duplicates += 1 }
                         continue
                     }
                     try manager.copyItem(at: source, to: copy)
@@ -256,11 +415,23 @@ extension AudioImport {
         return plan
     }
 
-    func copyAssociations(_ matches: [Association], progress: @MainActor (Progress) -> Void) async throws -> [Track] {
+    struct Attachments {
+        var tracks: [Track] = []
+        var created = Set<URL>()
+        var verified: [URL: FileIdentity] = [:]
+    }
+
+    func copyAssociations(_ matches: [Association], local: [Track],
+                          progress: @MainActor (Progress) -> Void) async throws -> Attachments {
+        var candidates: [String: Set<String>] = [:]
+        for track in local {
+            if let name = track.managedFilename, let digest = track.audioDigest {
+                candidates[digest, default: []].insert(name)
+            }
+        }
         let scopes = roots.filter { $0.startAccessingSecurityScopedResource() }
         defer { scopes.forEach { $0.stopAccessingSecurityScopedResource() } }
-        var copies: [URL] = []
-        var updated: [Track] = []
+        var result = Attachments()
         do {
             for (index, match) in matches.enumerated() {
                 try Task.checkCancellation()
@@ -272,20 +443,27 @@ extension AudioImport {
                 }
                 _ = try fileSize(file)
                 let copy = destination.appending(path: UUID().uuidString + "." + ext)
-                copies.append(copy)
                 try FileManager.default.copyItem(at: file, to: copy)
-                _ = try fileSize(copy)
-                try Self.validateAudio(copy)
-                let digest = try Self.digest(copy)
+                result.created.insert(copy)
+                let verified = try Self.fingerprint(copy)
+                let digest = verified.digest
                 if let expected = match.previewDigest, expected != digest { throw LibraryArchive.Failure.stale }
                 var track = match.track
-                track.source = .file(copy.lastPathComponent)
                 track.audioDigest = digest
-                updated.append(track)
+                if let names = candidates[digest], names.count == 1, let name = names.first,
+                   let existing = try? Self.fingerprint(destination.appending(path: name)), existing.digest == digest {
+                    track.source = .file(name)
+                    result.verified[destination.appending(path: name)] = existing.stamp
+                } else {
+                    track.source = .file(copy.lastPathComponent)
+                    result.verified[copy] = verified.stamp
+                    candidates[digest] = [copy.lastPathComponent]
+                }
+                result.tracks.append(track)
             }
-            return updated
+            return result
         } catch {
-            for copy in copies { try? FileManager.default.removeItem(at: copy) }
+            for copy in result.created { try? FileManager.default.removeItem(at: copy) }
             throw error
         }
     }

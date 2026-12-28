@@ -97,20 +97,25 @@ struct VideoDock: View {
         .sheet(isPresented: $showingLyrics) { VideoLyrics(library: library) }
         .sheet(isPresented: $showingQueue) {
             NavigationStack {
-                List(rows) { item in
-                    Button {
-                        library.playVideo(item.id)
-                        showingQueue = false
-                    } label: {
-                        HStack {
-                            if item.id == track.id { Image(systemName: "waveform").foregroundStyle(.tint) }
-                            Text(item.title).lineLimit(1)
-                            Spacer()
-                            Text(item.link == nil ? "本地" : item.positionLabel ?? "B 站").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                List {
+                    ForEach(rows) { item in
+                        Button {
+                            library.playVideo(item.id)
+                            showingQueue = false
+                        } label: {
+                            HStack {
+                                if item.id == track.id { Image(systemName: "waveform").foregroundStyle(.tint) }
+                                Text(item.title).lineLimit(1)
+                                Spacer()
+                                Text(item.link == nil ? "本地" : item.positionLabel ?? "B 站").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }.onMove(perform: library.moveVideoRows)
                 }.navigationTitle((library.mixedVideo ? "混合队列 · " : "视频队列 · ") + (autoplay && continuous ? library.activeVideoMode.title : "手动切换"))
                     .toolbar {
+                        #if os(iOS)
+                        ToolbarItem(placement: .primaryAction) { EditButton() }
+                        #endif
                         ToolbarItem(placement: .cancellationAction) {
                             Button("重新加载当前曲目") { showingQueue = false; library.reloadVideo() }
                         }
@@ -696,8 +701,12 @@ private struct BiliPlayer: PlatformWebView {
         let started: () -> Void
         let ended: (MusicLibrary.VideoAudio) -> Void
         private var pendingPlay: Bool
+        private var retriedNavigation = false
+        private var retryTask: Task<Void, Never>?
         let client: VideoClient?
-        var disposed = false
+        var disposed = false {
+            didSet { if disposed { retryTask?.cancel() } }
+        }
 
         init(_ player: BiliPlayer) {
             failed = player.$failed
@@ -801,7 +810,20 @@ private struct BiliPlayer: PlatformWebView {
         }
 
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            if (error as NSError).code != NSURLErrorCancelled { failed.wrappedValue = true }
+            guard !disposed, (error as NSError).code != NSURLErrorCancelled else { return }
+            guard !progress.usesAudio, progress.state == .loading, !retriedNavigation,
+                  let network = error as? URLError, VideoImport.canRetry(network),
+                  let url = network.failingURL, url.scheme == "https", url.host == "player.bilibili.com" else {
+                failed.wrappedValue = true
+                return
+            }
+            retriedNavigation = true
+            let session = progress.session
+            retryTask = Task { @MainActor [weak self, weak view] in
+                do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+                guard let self, !disposed, progress.session == session, progress.state == .loading else { return }
+                view?.load(URLRequest(url: url, timeoutInterval: 15))
+            }
         }
         func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             if (error as NSError).code != NSURLErrorCancelled { failed.wrappedValue = true }
